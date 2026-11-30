@@ -1,8 +1,8 @@
-# QtDesktopPet
+# StellarPet
 
 当前版本：**v0.3.1**。安装器、便携版和独立角色工坊分别提供完整运行依赖。
 
-QtDesktopPet 是一个基于 **Qt 6 Widgets / C++17** 的 Windows 桌面宠物，也是 **Codex、Google Antigravity、DeepSeek Harness（DSH）等编程 Agent 的本地状态展示窗口**。多个 Agent 同时工作时，每种来源显示一个胶囊，展开后按「Agent → 对话 → 命令与工具活动」查看进展，并通过角色状态和气泡提示待确认、暂停、完成或异常。桌宠还提供 AI 对话、AI 原生联网、本地提醒、天气查询、多种角色动画，以及制作角色素材的独立角色工坊。
+**StellarPet**（原 *QtDesktopPet*）是一款基于 **C++17 / Qt 6** 原生构建的轻量 Windows AI 桌面伙伴，也是专为 **Codex、Google Antigravity、DeepSeek Harness（DSH）** 等编程 Agent 打造的**桌面实时状态副屏**。多 Agent 并行工作时，桌宠通过底部胶囊、分层活动面板与角色神态气泡，实时同步命令进展、待确认、暂停、完成与异常提醒；日常陪伴中则提供多服务商 AI 对话与本地长期记忆、AI 原生联网、本地提醒、多源天气，以及支持 PNG / Animated WebP / 透明视频角色包与独立角色工坊的完整创作链路。
 
 > 当前项目仍在持续完善。角色素材、图标和音效的授权独立于源码许可证，再分发前请确认对应权限。
 
@@ -33,7 +33,7 @@ QtDesktopPet 是一个基于 **Qt 6 Widgets / C++17** 的 Windows 桌面宠物�
 
 ## 下载与开始使用
 
-普通用户可在本仓库的 [版本发布页面](https://github.com/Ysm-04/DesktopPet/releases) 下载对应文件：
+普通用户可在本仓库的 [版本发布页面](https://github.com/Ysm-04/StellarPet/releases) 下载对应文件：
 
 | 文件 | 用途 |
 | --- | --- |
@@ -48,7 +48,7 @@ QtDesktopPet 是一个基于 **Qt 6 Widgets / C++17** 的 Windows 桌面宠物�
 
 ## 可选扩展角色包
 
-为主安装包保持轻量，程序默认仅内置 `shiroko` 角色。如希望体验更多风格角色，可在 **[可选角色扩展包发布页（`character-packs`）](https://github.com/Ysm-04/DesktopPet/releases/tag/character-packs)** 按需下载（推荐配合 **QtDesktopPet v0.3.1+** 使用）：
+为主安装包保持轻量，程序默认仅内置 `shiroko` 角色。如希望体验更多风格角色，可在 **[可选角色扩展包发布页（`character-packs`）](https://github.com/Ysm-04/StellarPet/releases/tag/character-packs)** 按需下载（推荐配合 **StellarPet v0.3.1+** 使用）：
 
 | 角色包 | 压缩包 | 风格与媒体配置 |
 | --- | --- | --- |
@@ -167,7 +167,7 @@ AI 对话和联网请求发送到用户配置的服务商接口。API 密钥与�
 
 ## 运行数据
 
-运行配置和用户数据存放在 Qt 标准用户目录 `QStandardPaths::AppConfigLocation` 与 `QStandardPaths::AppDataLocation` 中，主要文件包括：
+运行配置和用户数据存放在 Qt 标准用户目录 `QStandardPaths::AppConfigLocation` 与 `QStandardPaths::AppDataLocation` 中（为无缝延续历史配置、密钥与角色数据，当前底层应用目录标识仍保留为 `QtDesktopPet`，Windows 下默认位于 `%LOCALAPPDATA%\QtDesktopPet\QtDesktopPet\`），主要文件包括：
 
 | 文件 | 内容 |
 | --- | --- |
@@ -267,7 +267,7 @@ MSVC 构建需在 Visual Studio 开发者命令环境中运行，或通过 `-Msv
 
 ```powershell
 powershell -NoProfile -ExecutionPolicy Bypass -File tools/prepare_github_export.ps1 `
-  -OutputDir D:\DesktopPet-github-export
+  -OutputDir D:\StellarPet-github-export
 ```
 
 导出排除内部文档、报告、构建产物、安装包、本地配置、日志和 Git 元数据。`docs/` 中仅放行已审核的 `character-studio.md` 与 `character-package-v2.md` 两份用户文档。

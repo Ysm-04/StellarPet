@@ -1,6 +1,6 @@
 # 角色工坊使用说明
 
-角色工坊是 QtDesktopPet 的独立角色作者工具，图形界面程序为 `QtDesktopPetCharacterStudio.exe`，命令行程序为 `QtDesktopPetCharacterTool.exe`。它将已有素材转换为可导入桌宠的角色包，不生成新动作，也不做 AI 补帧。
+角色工坊是 StellarPet 的独立角色作者工具，图形界面程序为 `QtDesktopPetCharacterStudio.exe`，命令行程序为 `QtDesktopPetCharacterTool.exe`。它将已有素材转换为可导入桌宠的角色包，不生成新动作，也不做 AI 补帧。
 
 ## 下载、解压和启动
 
