@@ -1,17 +1,24 @@
 {
-  "qt-desktop-pet-status": {
+  "stellar-pet-status": {
     "enabled": true,
     "SessionStart": [
       {
         "type": "command",
-        "command": "C:\\Path\\To\\QtDesktopPet\\QtDesktopPetBridge.exe --source antigravity --state working --summary \"Antigravity session started\" --stdin-sniff --stdout-json \"{}\"",
+        "command": "C:\\Path\\To\\StellarPet\\StellarPetBridge.exe --source antigravity --state idle --summary \"对话已就绪\" --stdin-sniff --stdout-json {}",
         "timeout": 5
       }
     ],
     "PreInvocation": [
       {
         "type": "command",
-        "command": "C:\\Path\\To\\QtDesktopPet\\QtDesktopPetBridge.exe --source antigravity --state working --summary \"Antigravity thinking\" --stdin-sniff --stdout-json \"{}\"",
+        "command": "C:\\Path\\To\\StellarPet\\StellarPetBridge.exe --source antigravity --state working --summary \"正在思考\" --stdin-sniff --stdout-json {}",
+        "timeout": 5
+      }
+    ],
+    "PostInvocation": [
+      {
+        "type": "command",
+        "command": "C:\\Path\\To\\StellarPet\\StellarPetBridge.exe --source antigravity --state working --stdin-sniff --stdout-json {}",
         "timeout": 5
       }
     ],
@@ -21,7 +28,7 @@
         "hooks": [
           {
             "type": "command",
-            "command": "C:\\Path\\To\\QtDesktopPet\\QtDesktopPetBridge.exe --source antigravity --state working --stdin-sniff --stdout-json \"{}\"",
+            "command": "C:\\Path\\To\\StellarPet\\StellarPetBridge.exe --source antigravity --state working --stdin-sniff --stdout-json {}",
             "timeout": 5
           }
         ]
@@ -30,7 +37,7 @@
     "Stop": [
       {
         "type": "command",
-        "command": "C:\\Path\\To\\QtDesktopPet\\QtDesktopPetBridge.exe --source antigravity --state done --stdin-sniff --stdout-json \"{}\"",
+        "command": "C:\\Path\\To\\StellarPet\\StellarPetBridge.exe --source antigravity --state done --stdin-sniff --stdout-json {}",
         "timeout": 5
       }
     ]

@@ -1,4 +1,4 @@
-param(
+﻿param(
     [Parameter(Mandatory)][string]$BuildDirectory,
     [Parameter(Mandatory)][string]$EncoderDirectory,
     [Parameter(Mandatory)][string]$WindeployQtPath,
@@ -26,7 +26,7 @@ foreach ($required in @('ffmpeg.exe','ffprobe.exe','build-encoder.sh','sources.j
     if (-not (Test-Path -LiteralPath (Join-Path $encoder $required))) { throw "Missing encoder distribution material: $required" }
 }
 New-Item -ItemType Directory -Path $output | Out-Null
-foreach ($exe in @('QtDesktopPetCharacterStudio.exe','QtDesktopPetCharacterTool.exe')) {
+foreach ($exe in @('StellarPetCharacterStudio.exe','StellarPetCharacterTool.exe')) {
     Copy-Item -LiteralPath (Join-Path $build $exe) -Destination $output
     & $WindeployQtPath --no-translations --no-compiler-runtime (Join-Path $output $exe)
     if ($LASTEXITCODE -ne 0) { throw "Qt deployment failed: $exe" }
@@ -47,7 +47,7 @@ Copy-Item -LiteralPath (Join-Path $repo 'CHANGELOG.md') -Destination $output
 $savedPath = $env:PATH
 try {
     $env:PATH = "$env:SystemRoot\System32;$env:SystemRoot"
-    & (Join-Path $output 'QtDesktopPetCharacterTool.exe') self-check
+    & (Join-Path $output 'StellarPetCharacterTool.exe') self-check
     if ($LASTEXITCODE -ne 0) { throw 'Author kit failed with an empty development PATH.' }
 } finally { $env:PATH = $savedPath }
 $manifest = @{}

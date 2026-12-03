@@ -5,8 +5,19 @@
         "hooks": [
           {
             "type": "command",
-            "command": "C:\\Path\\To\\QtDesktopPet\\QtDesktopPetBridge.exe --source codex --state working --summary \"Codex session started\" --stdin-sniff",
+            "command": "C:\\Path\\To\\StellarPet\\StellarPetBridge.exe --source codex --state idle --summary \"对话已就绪\" --stdin-sniff",
             "timeout": 5
+          }
+        ]
+      }
+    ],
+    "SessionEnd": [
+      {
+        "hooks": [
+          {
+            "type": "command",
+            "command": "C:\\Path\\To\\StellarPet\\StellarPetBridge.exe --source codex --state idle --summary \"对话已结束\" --stdin-sniff",
+            "timeout": 3
           }
         ]
       }
@@ -16,7 +27,19 @@
         "hooks": [
           {
             "type": "command",
-            "command": "C:\\Path\\To\\QtDesktopPet\\QtDesktopPetBridge.exe --source codex --state working --summary \"Codex thinking\" --stdin-sniff",
+            "command": "C:\\Path\\To\\StellarPet\\StellarPetBridge.exe --source codex --state working --summary \"正在思考\" --stdin-sniff",
+            "timeout": 5
+          }
+        ]
+      }
+    ],
+    "PreToolUse": [
+      {
+        "matcher": "*",
+        "hooks": [
+          {
+            "type": "command",
+            "command": "C:\\Path\\To\\StellarPet\\StellarPetBridge.exe --source codex --state working --stdin-sniff",
             "timeout": 5
           }
         ]
@@ -28,7 +51,62 @@
         "hooks": [
           {
             "type": "command",
-            "command": "C:\\Path\\To\\QtDesktopPet\\QtDesktopPetBridge.exe --source codex --state working --stdin-sniff",
+            "command": "C:\\Path\\To\\StellarPet\\StellarPetBridge.exe --source codex --state working --stdin-sniff",
+            "timeout": 5
+          }
+        ]
+      }
+    ],
+    "PermissionRequest": [
+      {
+        "hooks": [
+          {
+            "type": "command",
+            "command": "C:\\Path\\To\\StellarPet\\StellarPetBridge.exe --source codex --state needs_input --summary \"等待你确认权限\" --stdin-sniff",
+            "timeout": 5
+          }
+        ]
+      }
+    ],
+    "PreCompact": [
+      {
+        "hooks": [
+          {
+            "type": "command",
+            "command": "C:\\Path\\To\\StellarPet\\StellarPetBridge.exe --source codex --state working --stdin-sniff",
+            "timeout": 5
+          }
+        ]
+      }
+    ],
+    "PostCompact": [
+      {
+        "hooks": [
+          {
+            "type": "command",
+            "command": "C:\\Path\\To\\StellarPet\\StellarPetBridge.exe --source codex --state working --stdin-sniff",
+            "timeout": 5
+          }
+        ]
+      }
+    ],
+    "SubagentStart": [
+      {
+        "hooks": [
+          {
+            "type": "command",
+            "command": "C:\\Path\\To\\StellarPet\\StellarPetBridge.exe --source codex --state working --stdin-sniff",
+            "timeout": 5
+          }
+        ]
+      }
+    ],
+    "SubagentStop": [
+      {
+        "hooks": [
+          {
+            "type": "command",
+            "command": "C:\\Path\\To\\StellarPet\\StellarPetBridge.exe --source codex --state working --stdin-sniff",
             "timeout": 5
           }
         ]
@@ -39,7 +117,7 @@
         "hooks": [
           {
             "type": "command",
-            "command": "C:\\Path\\To\\QtDesktopPet\\QtDesktopPetBridge.exe --source codex --state needs_input --summary \"Codex paused\" --stdin-sniff",
+            "command": "C:\\Path\\To\\StellarPet\\StellarPetBridge.exe --source codex --state paused --summary \"已手动暂停\" --stdin-sniff",
             "timeout": 1
           }
         ]
@@ -50,7 +128,7 @@
         "hooks": [
           {
             "type": "command",
-            "command": "C:\\Path\\To\\QtDesktopPet\\QtDesktopPetBridge.exe --source codex --state done --stdin-sniff",
+            "command": "C:\\Path\\To\\StellarPet\\StellarPetBridge.exe --source codex --state done --stdin-sniff",
             "timeout": 5
           }
         ]

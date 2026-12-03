@@ -25,11 +25,15 @@ public:
         const QString &workspace = {});
 
     AgentRegistryUpdateResult ingest(const AgentStatusEvent &event, qint64 nowMs);
+    bool markSessionPaused(const QString &sessionKey, qint64 nowMs, AgentSessionSnapshot *updatedOut = nullptr);
+    bool markHostExited(const QString &sessionKey, qint64 nowMs);
     bool dismissSession(const QString &sessionKey, qint64 nowMs);
     bool pruneExpired(qint64 nowMs);
     void clear();
     void clearCompleted(qint64 nowMs);
 
+    bool findSession(const QString &sessionKey, AgentSessionSnapshot *sessionOut) const;
+    bool findBestSessionForSource(const QString &source, qint64 nowMs, AgentSessionSnapshot *sessionOut) const;
     AgentArbitrationResult arbitrate(qint64 nowMs) const;
     int activeSessionCount(qint64 nowMs) const;
 

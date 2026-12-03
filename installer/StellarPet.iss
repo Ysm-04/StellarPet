@@ -1,15 +1,15 @@
-#define AppName "QtDesktopPet"
+#define AppName "StellarPet"
 #ifndef AppVersion
-#define AppVersion "0.3.1"
+#define AppVersion "0.4.0"
 #endif
 #ifndef SourceDir
-#define SourceDir "..\dist\QtDesktopPet-0.3.1-windows-x64"
+#define SourceDir "..\dist\StellarPet-0.4.0-windows-x64"
 #endif
 #ifndef OutputDir
 #define OutputDir "..\dist\installer"
 #endif
 
-#if !FileExists(SourceDir + "\QtDesktopPetBridge.exe") || !FileExists(SourceDir + "\deployment-report.json")
+#if !FileExists(SourceDir + "\StellarPetBridge.exe") || !FileExists(SourceDir + "\deployment-report.json")
   #error "Run tools/package_release.ps1 first: verified bridge and deployment report are required."
 #endif
 #if !FileExists(SourceDir + "\platforms\qwindows.dll") || !FileExists(SourceDir + "\tls\qschannelbackend.dll")
@@ -29,7 +29,7 @@ DefaultDirName={localappdata}\Programs\{#AppName}
 DefaultGroupName={#AppName}
 DisableProgramGroupPage=yes
 OutputDir={#OutputDir}
-OutputBaseFilename=QtDesktopPet-{#AppVersion}-windows-x64-setup
+OutputBaseFilename=StellarPet-{#AppVersion}-windows-x64-setup
 Compression=lzma2
 SolidCompression=yes
 WizardStyle=modern
@@ -38,7 +38,7 @@ PrivilegesRequired=lowest
 ArchitecturesAllowed=x64compatible
 ArchitecturesInstallIn64BitMode=x64compatible
 SetupIconFile=..\resources\icons\app_icon.ico
-UninstallDisplayIcon={app}\QtDesktopPet.exe
+UninstallDisplayIcon={app}\StellarPet.exe
 
 [Languages]
 Name: "chinesesimplified"; MessagesFile: ".\languages\ChineseSimplified.isl"
@@ -51,16 +51,16 @@ Name: "startup"; Description: "开机自启动"; GroupDescription: "附加选项
 Source: "{#SourceDir}\*"; DestDir: "{app}"; Flags: ignoreversion recursesubdirs createallsubdirs
 
 [Registry]
-Root: HKCU; Subkey: "Software\Microsoft\Windows\CurrentVersion\Run"; ValueType: string; ValueName: "{#AppName}"; ValueData: """{app}\QtDesktopPet.exe"""; Flags: uninsdeletevalue; Tasks: startup
+Root: HKCU; Subkey: "Software\Microsoft\Windows\CurrentVersion\Run"; ValueType: string; ValueName: "{#AppName}"; ValueData: """{app}\StellarPet.exe"""; Flags: uninsdeletevalue; Tasks: startup
 
 [Icons]
-Name: "{group}\QtDesktopPet"; Filename: "{app}\QtDesktopPet.exe"; WorkingDir: "{app}"
+Name: "{group}\{#AppName}"; Filename: "{app}\StellarPet.exe"; WorkingDir: "{app}"
 Name: "{group}\使用说明"; Filename: "{sys}\notepad.exe"; Parameters: """{app}\使用说明.md"""
-Name: "{group}\卸载 QtDesktopPet"; Filename: "{uninstallexe}"
-Name: "{userdesktop}\QtDesktopPet"; Filename: "{app}\QtDesktopPet.exe"; WorkingDir: "{app}"; Tasks: desktopicon
+Name: "{group}\卸载 {#AppName}"; Filename: "{uninstallexe}"
+Name: "{userdesktop}\{#AppName}"; Filename: "{app}\StellarPet.exe"; WorkingDir: "{app}"; Tasks: desktopicon
 
 [Run]
-Filename: "{app}\QtDesktopPet.exe"; Description: "启动 QtDesktopPet"; Flags: nowait postinstall skipifsilent
+Filename: "{app}\StellarPet.exe"; Description: "启动 {#AppName}"; Flags: nowait postinstall skipifsilent
 
 [Code]
 var
@@ -74,6 +74,15 @@ begin
   end;
 end;
 
+procedure CurStepChanged(CurStep: TSetupStep);
+begin
+  if CurStep = ssPostInstall then
+  begin
+    // 清理旧版 QtDesktopPet 残留的开机自启动注册表项，避免旧路径失效。
+    RegDeleteValue(HKCU, 'Software\Microsoft\Windows\CurrentVersion\Run', 'QtDesktopPet');
+  end;
+end;
+
 function InitializeUninstall(): Boolean;
 var
   Answer: Integer;
@@ -81,8 +90,8 @@ begin
   Result := True;
   DeleteUserDataAfterUninstall := False;
   Answer := MsgBox(
-    '是否同时删除 QtDesktopPet 的用户配置、导入角色、聊天记录和日志？' + #13#10 + #13#10 +
-    '这会删除当前用户的 QtDesktopPet 数据，操作不可恢复。',
+    '是否同时删除 StellarPet 的用户配置、导入角色、聊天记录和日志（含历史 QtDesktopPet 数据）？' + #13#10 + #13#10 +
+    '这会删除当前用户的 StellarPet 与旧版 QtDesktopPet 本地数据，操作不可恢复。',
     mbConfirmation,
     MB_YESNO);
 
@@ -96,6 +105,8 @@ procedure CurUninstallStepChanged(CurUninstallStep: TUninstallStep);
 begin
   if (CurUninstallStep = usPostUninstall) and DeleteUserDataAfterUninstall then
   begin
+    DeleteDirIfExists(ExpandConstant('{userappdata}\StellarPet\StellarPet'));
+    DeleteDirIfExists(ExpandConstant('{localappdata}\StellarPet\StellarPet'));
     DeleteDirIfExists(ExpandConstant('{userappdata}\QtDesktopPet\QtDesktopPet'));
     DeleteDirIfExists(ExpandConstant('{localappdata}\QtDesktopPet\QtDesktopPet'));
   end;
@@ -103,5 +114,6 @@ begin
   if CurUninstallStep = usPostUninstall then
   begin
     RegDeleteValue(HKCU, 'Software\Microsoft\Windows\CurrentVersion\Run', '{#AppName}');
+    RegDeleteValue(HKCU, 'Software\Microsoft\Windows\CurrentVersion\Run', 'QtDesktopPet');
   end;
 end;

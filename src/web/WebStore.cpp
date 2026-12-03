@@ -28,6 +28,17 @@ QString normalizedProviderMode(const QString &mode)
 WebConfig normalizedConfig(WebConfig config)
 {
     config.providerMode = normalizedProviderMode(config.providerMode);
+    QMap<QString, QString> normalizedModes;
+    for (auto it = config.providerModes.constBegin(); it != config.providerModes.constEnd(); ++it)
+    {
+        const QString key = it.key().trimmed().toLower();
+        if (key.isEmpty())
+        {
+            continue;
+        }
+        normalizedModes.insert(key, normalizedProviderMode(it.value()));
+    }
+    config.providerModes = normalizedModes;
     config.timeoutMs = qBound(MinimumWebTimeoutMs, config.timeoutMs, MaximumWebTimeoutMs);
     return config;
 }
@@ -41,6 +52,15 @@ QJsonObject objectFromConfig(const WebConfig &config)
     root.insert(QStringLiteral("defaultToggleOn"), normalized.defaultToggleOn);
     root.insert(QStringLiteral("lastToggleOn"), normalized.lastToggleOn);
     root.insert(QStringLiteral("providerMode"), normalized.providerMode);
+    if (!normalized.providerModes.isEmpty())
+    {
+        QJsonObject modesObj;
+        for (auto it = normalized.providerModes.constBegin(); it != normalized.providerModes.constEnd(); ++it)
+        {
+            modesObj.insert(it.key(), it.value());
+        }
+        root.insert(QStringLiteral("providerModes"), modesObj);
+    }
     root.insert(QStringLiteral("timeoutMs"), normalized.timeoutMs);
     root.insert(QStringLiteral("showCitations"), normalized.showCitations);
     return root;
@@ -87,6 +107,11 @@ WebConfig WebStore::load(QString *errorMessage) const
     config.defaultToggleOn = root.value(QStringLiteral("defaultToggleOn")).toBool(config.defaultToggleOn);
     config.lastToggleOn = root.value(QStringLiteral("lastToggleOn")).toBool(config.lastToggleOn);
     config.providerMode = root.value(QStringLiteral("providerMode")).toString(config.providerMode);
+    const QJsonObject modesObj = root.value(QStringLiteral("providerModes")).toObject();
+    for (auto it = modesObj.constBegin(); it != modesObj.constEnd(); ++it)
+    {
+        config.providerModes.insert(it.key(), it.value().toString());
+    }
     config.timeoutMs = root.value(QStringLiteral("timeoutMs")).toInt(config.timeoutMs);
     config.showCitations = root.value(QStringLiteral("showCitations")).toBool(config.showCitations);
     return normalizedConfig(config);

@@ -1,6 +1,7 @@
 #include "GoogleGeminiProvider.h"
 
 #include "AIDiagnostics.h"
+#include "MultimodalMessageCodec.h"
 #include "../util/Logger.h"
 
 #include <QJsonArray>
@@ -44,7 +45,7 @@ QJsonObject textPart(const QString &text)
     return part;
 }
 
-QString textFromGeminiCandidate(const QJsonObject &candidate)
+QString rawTextFromGeminiCandidate(const QJsonObject &candidate)
 {
     const QJsonObject content = candidate.value(QStringLiteral("content")).toObject();
     const QJsonArray parts = content.value(QStringLiteral("parts")).toArray();
@@ -73,6 +74,22 @@ QString textFromGeminiCandidate(const QJsonObject &candidate)
     return result;
 }
 
+QString textFromGeminiCandidate(const QJsonObject &candidate)
+{
+    return MultimodalMessageCodec::stripLeadingThinkBlocks(rawTextFromGeminiCandidate(candidate));
+}
+
+QString rawTextFromGeminiResponse(const QJsonObject &root)
+{
+    const QJsonArray candidates = root.value(QStringLiteral("candidates")).toArray();
+    if (candidates.isEmpty() || !candidates.first().isObject())
+    {
+        return {};
+    }
+
+    return rawTextFromGeminiCandidate(candidates.first().toObject());
+}
+
 QString textFromGeminiResponse(const QJsonObject &root)
 {
     const QJsonArray candidates = root.value(QStringLiteral("candidates")).toArray();
@@ -92,7 +109,7 @@ QString geminiEmptyResponseReason(const QJsonObject &root)
     const QString blockReason = promptFeedback.value(QStringLiteral("blockReason")).toString().trimmed();
     if (!blockReason.isEmpty())
     {
-        details.append(QStringLiteral("prompt blocked: ") + blockReason);
+        return QStringLiteral("Gemini 请求被安全策略拦截（%1）。").arg(blockReason);
     }
 
     const QJsonArray candidates = root.value(QStringLiteral("candidates")).toArray();
@@ -100,6 +117,10 @@ QString geminiEmptyResponseReason(const QJsonObject &root)
     {
         const QJsonObject candidate = candidates.first().toObject();
         const QString finishReason = candidate.value(QStringLiteral("finishReason")).toString().trimmed();
+        if (finishReason == QStringLiteral("MAX_TOKENS"))
+        {
+            return QStringLiteral("AI 思考耗尽了当前最大输出长度（Max Tokens），未生成正文。请在「设置 → AI 配置」中调大 Max Tokens（建议 8192）。");
+        }
         if (!finishReason.isEmpty())
         {
             details.append(QStringLiteral("finishReason=") + finishReason);
@@ -193,9 +214,13 @@ void GoogleGeminiProvider::sendChatRequestInternal(
     m_streamCallback = std::move(streamCallback);
     m_streaming = stream;
     m_streamDone = false;
+    m_sawSseData = false;
+    m_thinkFilter.reset();
     m_streamBuffer.clear();
     m_streamRawBody.clear();
     m_streamedContent.clear();
+    m_streamFinishReason.clear();
+    m_streamBlockReason.clear();
 
     const QUrl url = requestUrl(stream);
     QNetworkRequest networkRequest(url);
@@ -299,19 +324,26 @@ QJsonObject GoogleGeminiProvider::buildPayload(const ChatRequest &request) const
     for (const ChatMessage &message : request.messages)
     {
         const QString content = message.content.trimmed();
-        if (content.isEmpty())
+        const bool hasImages = MultimodalMessageCodec::hasImageAttachments(message);
+        if (content.isEmpty() && !hasImages)
         {
             continue;
         }
 
         if (message.role == QStringLiteral("system"))
         {
-            systemParts.append(content);
+            if (!content.isEmpty())
+            {
+                systemParts.append(content);
+            }
             continue;
         }
 
-        QJsonArray parts;
-        parts.append(textPart(content));
+        const QJsonArray parts = MultimodalMessageCodec::buildGeminiParts(message);
+        if (parts.isEmpty())
+        {
+            continue;
+        }
 
         QJsonObject item;
         item.insert(QStringLiteral("role"), geminiRole(message.role));
@@ -489,6 +521,12 @@ void GoogleGeminiProvider::handleStreamReadyRead()
     }
 
     const QByteArray chunk = m_currentReply->readAll();
+    if (chunk.isEmpty())
+    {
+        return;
+    }
+
+    m_timeoutTimer.start(m_config.timeoutMs);
     m_streamRawBody.append(chunk);
     m_streamBuffer.append(chunk);
     processStreamBuffer();
@@ -527,6 +565,7 @@ void GoogleGeminiProvider::processStreamBuffer()
 
 bool GoogleGeminiProvider::handleStreamPayload(const QByteArray &payload)
 {
+    m_sawSseData = true;
     if (payload == "[DONE]")
     {
         m_streamDone = true;
@@ -552,7 +591,33 @@ bool GoogleGeminiProvider::handleStreamPayload(const QByteArray &payload)
         return false;
     }
 
-    const QString content = textFromGeminiResponse(root);
+    const QString blockReason = root.value(QStringLiteral("promptFeedback"))
+        .toObject()
+        .value(QStringLiteral("blockReason"))
+        .toString()
+        .trimmed();
+    if (!blockReason.isEmpty())
+    {
+        m_streamBlockReason = blockReason;
+    }
+
+    const QJsonArray candidates = root.value(QStringLiteral("candidates")).toArray();
+    if (!candidates.isEmpty() && candidates.first().isObject())
+    {
+        const QString finishReason = candidates.first().toObject().value(QStringLiteral("finishReason")).toString().trimmed();
+        if (!finishReason.isEmpty())
+        {
+            m_streamFinishReason = finishReason;
+        }
+    }
+
+    const QString rawContent = rawTextFromGeminiResponse(root);
+    if (rawContent.isEmpty())
+    {
+        return true;
+    }
+
+    const QString content = m_thinkFilter.feed(rawContent);
     if (content.isEmpty())
     {
         return true;
@@ -567,7 +632,7 @@ bool GoogleGeminiProvider::handleStreamPayload(const QByteArray &payload)
     return true;
 }
 
-ChatResponse GoogleGeminiProvider::finishStreamingResponse(QNetworkReply *reply, const QByteArray &body) const
+ChatResponse GoogleGeminiProvider::finishStreamingResponse(QNetworkReply *reply, const QByteArray &body)
 {
     const int httpStatus = reply->attribute(QNetworkRequest::HttpStatusCodeAttribute).toInt();
     const QByteArray diagnosticBody = m_streamedContent.isEmpty()
@@ -592,14 +657,54 @@ ChatResponse GoogleGeminiProvider::finishStreamingResponse(QNetworkReply *reply,
         return {false, {}, reply->errorString(), httpStatus};
     }
 
-    if (m_streamedContent.isEmpty())
+    if (!m_sawSseData && m_streamedContent.isEmpty() && !m_streamRawBody.trimmed().isEmpty())
     {
-        Logger::warning(QStringLiteral("AI streaming response content is empty: %1 httpStatus=%2 streamDone=%3 residualBytes=%4 bodySummary=\"%5\"")
+        const ChatResponse fallback = parseResponse(reply, m_streamRawBody);
+        if (fallback.success && !fallback.content.isEmpty() && m_streamCallback)
+        {
+            m_streamCallback(fallback.content);
+        }
+        return fallback;
+    }
+
+    const QString tail = m_thinkFilter.flush();
+    if (!tail.isEmpty())
+    {
+        m_streamedContent += tail;
+        if (m_streamCallback)
+        {
+            m_streamCallback(tail);
+        }
+    }
+
+    if (m_streamedContent.trimmed().isEmpty())
+    {
+        Logger::warning(QStringLiteral("AI streaming response content is empty: %1 httpStatus=%2 streamDone=%3 finishReason=\"%4\" blockReason=\"%5\" residualBytes=%6 bodySummary=\"%7\"")
             .arg(AIDiagnostics::diagnosticContext(m_config, reply->request().url()))
             .arg(httpStatus)
             .arg(m_streamDone ? QStringLiteral("true") : QStringLiteral("false"))
+            .arg(m_streamFinishReason)
+            .arg(m_streamBlockReason)
             .arg(QString::number(m_streamBuffer.size()))
             .arg(AIDiagnostics::responseBodySummary(diagnosticBody)));
+        if (!m_streamBlockReason.isEmpty())
+        {
+            return {
+                false,
+                {},
+                QStringLiteral("Gemini 请求被安全策略拦截（%1）。").arg(m_streamBlockReason),
+                httpStatus,
+            };
+        }
+        if (m_streamFinishReason == QStringLiteral("MAX_TOKENS"))
+        {
+            return {
+                false,
+                {},
+                QStringLiteral("AI 思考耗尽了当前最大输出长度（Max Tokens），未生成正文。请在「设置 → AI 配置」中调大 Max Tokens（建议 8192）。"),
+                httpStatus,
+            };
+        }
         return {false, {}, QStringLiteral("Gemini streaming response content is empty."), httpStatus};
     }
 
@@ -657,9 +762,13 @@ void GoogleGeminiProvider::clearReply()
     }
 
     m_streamCallback = nullptr;
+    m_thinkFilter.reset();
     m_streamBuffer.clear();
     m_streamRawBody.clear();
     m_streamedContent.clear();
+    m_streamFinishReason.clear();
+    m_streamBlockReason.clear();
     m_streaming = false;
     m_streamDone = false;
+    m_sawSseData = false;
 }

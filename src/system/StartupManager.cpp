@@ -8,7 +8,8 @@
 namespace
 {
 const QString RunRegistryPath = QStringLiteral("HKEY_CURRENT_USER\\Software\\Microsoft\\Windows\\CurrentVersion\\Run");
-const QString StartupEntryName = QStringLiteral("QtDesktopPet");
+const QString StartupEntryName = QStringLiteral("StellarPet");
+const QString LegacyStartupEntryName = QStringLiteral("QtDesktopPet");
 
 QString quotedCommand(const QString &filePath)
 {
@@ -58,6 +59,7 @@ bool setLaunchAtStartupEnabled(bool enabled, QString *errorMessage)
     {
         settings.remove(StartupEntryName);
     }
+    settings.remove(LegacyStartupEntryName);
 
     settings.sync();
     if (settings.status() != QSettings::NoError)
@@ -72,5 +74,31 @@ bool setLaunchAtStartupEnabled(bool enabled, QString *errorMessage)
     }
 
     return true;
+}
+
+void migrateLegacyStartupEntryIfNeeded()
+{
+    if (QCoreApplication::organizationName().contains(QStringLiteral("QA"), Qt::CaseInsensitive))
+    {
+        return;
+    }
+
+    QSettings settings(RunRegistryPath, QSettings::NativeFormat);
+    const QString legacyValue = settings.value(LegacyStartupEntryName).toString().trimmed();
+    if (legacyValue.isEmpty())
+    {
+        return;
+    }
+
+    if (settings.value(StartupEntryName).toString().trimmed().isEmpty())
+    {
+        const QString command = startupCommandForCurrentExecutable();
+        if (!command.isEmpty())
+        {
+            settings.setValue(StartupEntryName, command);
+        }
+    }
+    settings.remove(LegacyStartupEntryName);
+    settings.sync();
 }
 }

@@ -23,7 +23,7 @@ int main(int argc, char **argv)
     // No widgets or production configuration are created by the CLI.
     QApplication app(argc, argv);
     QCoreApplication::setLibraryPaths({QCoreApplication::applicationDirPath()});
-    app.setApplicationName("QtDesktopPetCharacterTool");
+    app.setApplicationName("StellarPetCharacterTool");
     app.setApplicationVersion(QStringLiteral(PET_VERSION));
     if (app.arguments().contains("--version"))
     {
@@ -41,7 +41,7 @@ int main(int argc, char **argv)
     const QString command = args.value(1);
     if (command.isEmpty() || command == "--help")
     {
-        QTextStream(stdout) << "QtDesktopPetCharacterTool probe|convert|preview|validate|self-check\n"
+        QTextStream(stdout) << "StellarPetCharacterTool probe|convert|preview|validate|self-check\n"
             "  --recipe task.json OR --input local-path [--output NEW-directory]\n"
             "  --cancel-file local-token (GUI queue cancellation); Ctrl+C is also supported.\n"
             "Exit: 0 success, 2 input, 3 dependency, 4 conversion, 5 validation, 130 cancellation.\n";

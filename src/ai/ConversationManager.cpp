@@ -2,6 +2,7 @@
 
 #include "ConversationRecallEngine.h"
 #include "LongTermMemoryStore.h"
+#include "MultimodalMessageCodec.h"
 #include "../character/CharacterPersonaStore.h"
 
 #include <QDateTime>
@@ -104,6 +105,16 @@ QVector<ChatMessage> mergedArchiveAndMemory(QVector<ChatMessage> archive, const 
     if (!memory.isEmpty())
     {
         const int overlap = overlappingMessageCount(archive, memory);
+        const int archiveOverlapStart = archive.size() - overlap;
+        for (int index = 0; index < overlap; ++index)
+        {
+            const ChatMessage &memoryMessage = memory.at(index);
+            ChatMessage &archiveMessage = archive[archiveOverlapStart + index];
+            if (archiveMessage.attachments.isEmpty() && !memoryMessage.attachments.isEmpty())
+            {
+                archiveMessage.attachments = memoryMessage.attachments;
+            }
+        }
         for (int index = overlap; index < memory.size(); ++index)
         {
             const ChatMessage &message = memory.at(index);
@@ -119,6 +130,109 @@ QVector<ChatMessage> mergedArchiveAndMemory(QVector<ChatMessage> archive, const 
         archive.erase(archive.begin());
     }
     return archive;
+}
+
+struct MessagePair
+{
+    ChatMessage user;
+    ChatMessage assistant;
+};
+
+struct SameCharacterContextWindow
+{
+    QVector<MessagePair> reversedPairs;
+    int trailingSameCharWindow = 0;
+};
+
+int normalizedRequestMaxPairs(bool useMax, int maxMessages)
+{
+    if (useMax)
+    {
+        return std::numeric_limits<int>::max();
+    }
+
+    if (maxMessages > 0)
+    {
+        const int desiredCount = maxMessages == 1
+            ? 2
+            : (maxMessages - (maxMessages % 2));
+        return desiredCount / 2;
+    }
+
+    return 0;
+}
+
+SameCharacterContextWindow collectSameCharacterContextWindow(
+    const QVector<ChatMessage> &archivePool,
+    const QString &activeCharId,
+    int maxPairs,
+    int historyCharBudget,
+    bool includeHistoryAttachments)
+{
+    SameCharacterContextWindow result;
+    const int poolSize = static_cast<int>(archivePool.size());
+    int accumulatedChars = 0;
+    int retainedHistoryImages = 0;
+    bool stillTrailing = true;
+
+    for (int index = poolSize - 2; index >= 0 && result.reversedPairs.size() < maxPairs;)
+    {
+        const ChatMessage &first = archivePool.at(index);
+        const ChatMessage &second = archivePool.at(index + 1);
+        if (first.role != QStringLiteral("user") || second.role != QStringLiteral("assistant"))
+        {
+            stillTrailing = false;
+            --index;
+            continue;
+        }
+
+        const bool sameCharacter = normalizedCharacterId(first.characterId) == activeCharId
+            && normalizedCharacterId(second.characterId) == activeCharId;
+        if (sameCharacter)
+        {
+            ChatMessage cleanedUser = first;
+            if (!includeHistoryAttachments
+                || !stillTrailing
+                || result.reversedPairs.size() >= ConversationManager::MaxRetainedImageTurns
+                || retainedHistoryImages >= ConversationManager::MaxRetainedHistoryImages)
+            {
+                cleanedUser.attachments.clear();
+            }
+            else
+            {
+                QVector<ChatAttachment> valid = MultimodalMessageCodec::validImageAttachments(cleanedUser.attachments);
+                const int remainingSlots = ConversationManager::MaxRetainedHistoryImages - retainedHistoryImages;
+                if (valid.size() > remainingSlots)
+                {
+                    valid = valid.mid(valid.size() - remainingSlots);
+                }
+                cleanedUser.attachments = valid;
+                retainedHistoryImages += valid.size();
+            }
+
+            ChatMessage cleanedAssistant = second;
+            cleanedAssistant.content = stripTrailingWebStatusLines(cleanedAssistant.content);
+            cleanedAssistant.attachments.clear();
+            const int pairChars = cleanedUser.content.size() + cleanedAssistant.content.size();
+            if (!result.reversedPairs.isEmpty() && accumulatedChars + pairChars > historyCharBudget)
+            {
+                break;
+            }
+            accumulatedChars += pairChars;
+            result.reversedPairs.append({cleanedUser, cleanedAssistant});
+            if (stillTrailing)
+            {
+                result.trailingSameCharWindow += 2;
+            }
+        }
+        else
+        {
+            stillTrailing = false;
+        }
+        index -= 2;
+    }
+
+    return result;
 }
 }
 
@@ -150,11 +264,14 @@ QString ConversationManager::fixedCapabilityPrompt()
         "   - 如果当前请求已经提供了服务端搜索/联网工具，请直接按需搜索并基于搜索结果简短作答；若未开启联网或当前配置不可用，再提醒用户检查联网设置，不要假装已经搜索。\n"
         "5. 长期记忆：\n"
         "   - 用户可以直接说“记住我…”、“把我们刚刚讨论的…提炼到长期记忆中”、“查看长期记忆”或“忘掉关于…的记忆”，应用会自动拦截或结合上下文提炼保存到长期记忆本，也可在 设置 → 长期记忆 中管理。\n"
+        "6. 桌面识屏与图片分析：\n"
+        "   - 用户可通过全局快捷键框选截屏、右键截屏、粘贴剪贴板图片或拖入图片（单次最多 3 张）交给你分析。\n"
         "\n"
         "回答规则：\n"
         "- 如果用户只是闲聊，直接自然回复。\n"
         "- 如果用户问“你能做什么”，用简短列表说明上述功能和示例。\n"
         "- 如果用户要创建提醒或查询天气，可以直接提示用户按示例输入。\n"
+        "- 当本轮请求或紧邻上下文中附带了用户主动截取或上传的图片时，请直接结合画面内容简短、准确地作答，不要声称自己看不到图片；若当前请求未附带任何图片，不要假装能实时看到用户屏幕，可提示用户使用识屏快捷键或在输入框截屏/贴图。\n"
         "- 当前应用不能读取、搜索、创建、修改或删除电脑上的其他本地文件，不能启动本地应用，也不能执行命令或脚本；遇到这类请求要明确说明能力边界。\n"
         "- 如果当次请求中附带了本应用保存的 `[用户长期记忆]`，请在相关时自然运用其中的用户背景与偏好，不要生硬复述。\n"
         "- 如果当次请求中附带了本应用检索出的 `[本地历史对话参考]`，可以自然结合其中的早期记录回答用户回顾。\n"
@@ -176,6 +293,45 @@ bool ConversationManager::isBusy() const
 bool ConversationManager::hasHistory() const
 {
     return !m_history.isEmpty();
+}
+
+bool ConversationManager::hasPendingHistoryImages() const
+{
+    bool anyMemoryImages = false;
+    for (const ChatMessage &message : m_history)
+    {
+        if (MultimodalMessageCodec::hasImageAttachments(message))
+        {
+            anyMemoryImages = true;
+            break;
+        }
+    }
+    if (!anyMemoryImages)
+    {
+        return false;
+    }
+
+    const int maxPairs = normalizedRequestMaxPairs(m_requestContextUseMax, m_maxRequestContextMessages);
+    if (maxPairs <= 0)
+    {
+        return false;
+    }
+
+    const QVector<ChatMessage> archivePool = fullHistory();
+    const SameCharacterContextWindow contextWindow = collectSameCharacterContextWindow(
+        archivePool,
+        normalizedCharacterId(m_currentCharacterId),
+        maxPairs,
+        qMax(400, m_requestContextMaxChars),
+        true);
+    for (const MessagePair &pair : contextWindow.reversedPairs)
+    {
+        if (MultimodalMessageCodec::hasImageAttachments(pair.user))
+        {
+            return true;
+        }
+    }
+    return false;
 }
 
 QVector<ChatMessage> ConversationManager::history() const
@@ -269,7 +425,12 @@ void ConversationManager::setConversationMetadata(const QString &provider, const
 
 void ConversationManager::setCurrentCharacterId(const QString &characterId)
 {
-    m_currentCharacterId = normalizedCharacterId(characterId);
+    const QString nextId = normalizedCharacterId(characterId);
+    if (m_currentCharacterId != nextId)
+    {
+        m_currentCharacterId = nextId;
+        pruneAttachmentPayloadsInHistory();
+    }
 }
 
 QString ConversationManager::currentCharacterId() const
@@ -314,10 +475,23 @@ bool ConversationManager::setProvider(std::unique_ptr<LLMProvider> provider)
 
 ChatRequest ConversationManager::buildRequestForUserMessage(const QString &message) const
 {
-    const QString content = message.trimmed();
+    return buildRequestForUserMessage(message, {}, true);
+}
+
+ChatRequest ConversationManager::buildRequestForUserMessage(
+    const QString &message,
+    const QVector<ChatAttachment> &attachments,
+    bool includeHistoryAttachments) const
+{
+    const QVector<ChatAttachment> validImages = MultimodalMessageCodec::validImageAttachments(attachments);
+    QString content = message.trimmed();
     if (content.isEmpty())
     {
-        return {};
+        if (validImages.isEmpty())
+        {
+            return {};
+        }
+        content = MultimodalMessageCodec::defaultImagePrompt();
     }
 
     const ChatMessage userMessage{
@@ -326,13 +500,26 @@ ChatRequest ConversationManager::buildRequestForUserMessage(const QString &messa
         QDateTime::currentDateTime(),
         m_currentProvider,
         m_currentModel,
-        normalizedCharacterId(m_currentCharacterId)};
-    return buildRequest(userMessage);
+        normalizedCharacterId(m_currentCharacterId),
+        validImages};
+    return buildRequest(userMessage, includeHistoryAttachments);
 }
 
 void ConversationManager::appendExternalExchange(const QString &userMessage, const QString &assistantMessage)
 {
-    const QString userContent = userMessage.trimmed();
+    appendExternalExchange(userMessage, assistantMessage, {});
+}
+
+void ConversationManager::appendExternalExchange(
+    const QString &userMessage,
+    const QString &assistantMessage,
+    const QVector<ChatAttachment> &userAttachments)
+{
+    const QVector<ChatAttachment> validImages = MultimodalMessageCodec::validImageAttachments(userAttachments);
+    const QString effectiveUserContent = userMessage.trimmed().isEmpty() && !validImages.isEmpty()
+        ? MultimodalMessageCodec::defaultImagePrompt()
+        : userMessage.trimmed();
+    const QString userContent = MultimodalMessageCodec::decorateHistoryUserContent(effectiveUserContent, validImages);
     const QString assistantContent = assistantMessage.trimmed();
     if (userContent.isEmpty() || assistantContent.isEmpty())
     {
@@ -340,21 +527,48 @@ void ConversationManager::appendExternalExchange(const QString &userMessage, con
     }
 
     const QString charId = normalizedCharacterId(m_currentCharacterId);
-    const ChatMessage user{QStringLiteral("user"), userContent, QDateTime::currentDateTime(), m_currentProvider, m_currentModel, charId};
-    const ChatMessage assistant{QStringLiteral("assistant"), assistantContent, QDateTime::currentDateTime(), m_currentProvider, m_currentModel, charId};
+    const ChatMessage user{
+        QStringLiteral("user"),
+        userContent,
+        QDateTime::currentDateTime(),
+        m_currentProvider,
+        m_currentModel,
+        charId,
+        validImages};
+    const ChatMessage assistant{
+        QStringLiteral("assistant"),
+        assistantContent,
+        QDateTime::currentDateTime(),
+        m_currentProvider,
+        m_currentModel,
+        charId};
     appendExchange(user, assistant);
 }
 
 void ConversationManager::sendUserMessageStreaming(const QString &message, StreamCallback streamCallback, ResponseCallback callback)
 {
-    const QString content = message.trimmed();
+    sendUserMessageStreaming(message, {}, std::move(streamCallback), std::move(callback));
+}
+
+void ConversationManager::sendUserMessageStreaming(
+    const QString &message,
+    const QVector<ChatAttachment> &attachments,
+    StreamCallback streamCallback,
+    ResponseCallback callback)
+{
+    const QVector<ChatAttachment> validImages = MultimodalMessageCodec::validImageAttachments(attachments);
+    QString content = message.trimmed();
     if (content.isEmpty())
     {
-        if (callback)
+        if (validImages.isEmpty())
         {
-            callback({false, {}, QStringLiteral("Message is empty."), 0});
+            if (callback)
+            {
+                callback({false, {}, QStringLiteral("Message is empty."), 0});
+            }
+            return;
         }
-        return;
+        content = MultimodalMessageCodec::defaultImagePrompt();
     }
 
     if (!m_provider)
@@ -377,21 +591,31 @@ void ConversationManager::sendUserMessageStreaming(const QString &message, Strea
 
     const QDateTime timestamp = QDateTime::currentDateTime();
     const QString charId = normalizedCharacterId(m_currentCharacterId);
-    const ChatMessage userMessage{QStringLiteral("user"), content, timestamp, m_currentProvider, m_currentModel, charId};
+    const ChatMessage requestUserMessage{
+        QStringLiteral("user"),
+        content,
+        timestamp,
+        m_currentProvider,
+        m_currentModel,
+        charId,
+        validImages};
+    ChatMessage storedUserMessage = requestUserMessage;
+    storedUserMessage.content = MultimodalMessageCodec::decorateHistoryUserContent(content, validImages);
+
     m_provider->sendStreamingChatRequest(
-        buildRequest(userMessage),
+        buildRequest(requestUserMessage),
         std::move(streamCallback),
-        [this, userMessage, callback = std::move(callback)](const ChatResponse &response) mutable {
+        [this, storedUserMessage, callback = std::move(callback)](const ChatResponse &response) mutable {
             if (response.success)
             {
                 ChatMessage assistantMessage{
                     QStringLiteral("assistant"),
                     response.content,
                     QDateTime::currentDateTime(),
-                    userMessage.provider,
-                    userMessage.model,
-                    userMessage.characterId};
-                appendExchange(userMessage, assistantMessage);
+                    storedUserMessage.provider,
+                    storedUserMessage.model,
+                    storedUserMessage.characterId};
+                appendExchange(storedUserMessage, assistantMessage);
             }
 
             if (callback)
@@ -399,6 +623,14 @@ void ConversationManager::sendUserMessageStreaming(const QString &message, Strea
                 callback(response);
             }
         });
+}
+
+void ConversationManager::clearHistoryAttachments()
+{
+    for (ChatMessage &message : m_history)
+    {
+        message.attachments.clear();
+    }
 }
 
 void ConversationManager::cancel()
@@ -420,71 +652,22 @@ void ConversationManager::clear()
     m_prunedHistoryMessageCount = 0;
 }
 
-ChatRequest ConversationManager::buildRequest(const ChatMessage &userMessage) const
+ChatRequest ConversationManager::buildRequest(const ChatMessage &userMessage, bool includeHistoryAttachments) const
 {
     const QVector<ChatMessage> archivePool = fullHistory();
     const int poolSize = static_cast<int>(archivePool.size());
     const int historyCharBudget = qMax(400, m_requestContextMaxChars);
     const QString activeCharId = normalizedCharacterId(m_currentCharacterId);
+    const int maxPairs = normalizedRequestMaxPairs(m_requestContextUseMax, m_maxRequestContextMessages);
 
-    int maxPairs = 0;
-    if (m_requestContextUseMax)
-    {
-        maxPairs = std::numeric_limits<int>::max();
-    }
-    else if (m_maxRequestContextMessages > 0)
-    {
-        const int desiredCount = m_maxRequestContextMessages == 1
-            ? 2
-            : (m_maxRequestContextMessages - (m_maxRequestContextMessages % 2));
-        maxPairs = desiredCount / 2;
-    }
-
-    struct MessagePair
-    {
-        ChatMessage user;
-        ChatMessage assistant;
-    };
-    QVector<MessagePair> reversedSameCharPairs;
-    int accumulatedChars = 0;
-    int trailingSameCharWindow = 0;
-    bool stillTrailing = true;
-
-    for (int index = poolSize - 2; index >= 0 && reversedSameCharPairs.size() < maxPairs;)
-    {
-        const ChatMessage &first = archivePool.at(index);
-        const ChatMessage &second = archivePool.at(index + 1);
-        if (first.role != QStringLiteral("user") || second.role != QStringLiteral("assistant"))
-        {
-            stillTrailing = false;
-            --index;
-            continue;
-        }
-
-        const bool sameCharacter = normalizedCharacterId(first.characterId) == activeCharId
-            && normalizedCharacterId(second.characterId) == activeCharId;
-        if (sameCharacter)
-        {
-            ChatMessage cleanedAssistant = second;
-            cleanedAssistant.content = stripTrailingWebStatusLines(cleanedAssistant.content);
-            const int pairChars = first.content.size() + cleanedAssistant.content.size();
-            if (!reversedSameCharPairs.isEmpty() && accumulatedChars + pairChars > historyCharBudget)
-            {
-                break;
-            }
-            accumulatedChars += pairChars;
-            reversedSameCharPairs.append({first, cleanedAssistant});
-            if (stillTrailing)
-            {
-                trailingSameCharWindow += 2;
-            }
-        }
-        else
-        {
-            stillTrailing = false;
-        }
-        index -= 2;
-    }
+    const SameCharacterContextWindow contextWindow = collectSameCharacterContextWindow(
+        archivePool,
+        activeCharId,
+        maxPairs,
+        historyCharBudget,
+        includeHistoryAttachments);
+    const QVector<MessagePair> &reversedSameCharPairs = contextWindow.reversedPairs;
+    const int trailingSameCharWindow = contextWindow.trailingSameCharWindow;
 
     QString priorRoleBackgroundBlock;
     if (maxPairs > 0 && poolSize >= 2)
@@ -613,6 +796,7 @@ void ConversationManager::appendExchange(const ChatMessage &userMessage, const C
     m_history.append(userMessage);
     m_history.append(assistantMessage);
     pruneHistory();
+    pruneAttachmentPayloadsInHistory();
 }
 
 void ConversationManager::pruneHistory()
@@ -626,6 +810,58 @@ void ConversationManager::pruneHistory()
     const int removeCount = m_history.size() - maxMessages;
     m_history.erase(m_history.begin(), m_history.begin() + removeCount);
     m_prunedHistoryMessageCount += removeCount;
+    pruneAttachmentPayloadsInHistory();
+}
+
+void ConversationManager::pruneAttachmentPayloadsInHistory()
+{
+    const QString activeCharId = normalizedCharacterId(m_currentCharacterId);
+    int retainedTrailingPairs = 0;
+    int retainedImages = 0;
+    bool inTrailingActiveBlock = true;
+
+    for (int index = static_cast<int>(m_history.size()) - 2; index >= 0; index -= 2)
+    {
+        ChatMessage &first = m_history[index];
+        ChatMessage &second = m_history[index + 1];
+        const bool sameCharacter = first.role == QStringLiteral("user")
+            && second.role == QStringLiteral("assistant")
+            && normalizedCharacterId(first.characterId) == activeCharId
+            && normalizedCharacterId(second.characterId) == activeCharId;
+
+        if (inTrailingActiveBlock
+            && sameCharacter
+            && retainedTrailingPairs < MaxRetainedImageTurns)
+        {
+            ++retainedTrailingPairs;
+            QVector<ChatAttachment> valid = MultimodalMessageCodec::validImageAttachments(first.attachments);
+            const int remainingSlots = qMax(0, MaxRetainedHistoryImages - retainedImages);
+            if (remainingSlots <= 0 || valid.isEmpty())
+            {
+                first.attachments.clear();
+            }
+            else
+            {
+                if (valid.size() > remainingSlots)
+                {
+                    valid = valid.mid(valid.size() - remainingSlots);
+                }
+                first.attachments = valid;
+                retainedImages += first.attachments.size();
+            }
+        }
+        else
+        {
+            inTrailingActiveBlock = false;
+            first.attachments.clear();
+        }
+        second.attachments.clear();
+    }
+
+    if (m_history.size() % 2 != 0)
+    {
+        m_history.first().attachments.clear();
+    }
 }
 
 int ConversationManager::normalizedStoredHistoryLimit() const

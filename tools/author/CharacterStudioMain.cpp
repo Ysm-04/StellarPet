@@ -64,7 +64,7 @@ class Studio : public QWidget
 public:
     Studio()
     {
-        setWindowTitle(QStringLiteral("角色工坊 · QtDesktopPet"));
+        setWindowTitle(QStringLiteral("角色工坊 · StellarPet"));
 #ifdef Q_OS_WIN
         m_process.setCreateProcessArgumentsModifier([](QProcess::CreateProcessArguments *arguments) {
             arguments->flags |= 0x08000000; // CREATE_NO_WINDOW
@@ -340,7 +340,7 @@ private:
     {
         if (m_process.state() != QProcess::NotRunning || m_queue.isEmpty() || !m_current.recipe.isEmpty()) return;
         m_current = m_queue.dequeue(); m_result = {}; m_pending.clear(); m_progress->setRange(0, 0);
-        m_process.setProgram(QDir(QCoreApplication::applicationDirPath()).filePath("QtDesktopPetCharacterTool.exe"));
+        m_process.setProgram(QDir(QCoreApplication::applicationDirPath()).filePath("StellarPetCharacterTool.exe"));
         m_process.setArguments({m_current.command, "--recipe", m_current.recipe, "--cancel-file", m_current.cancel});
         m_process.start(QIODevice::ReadOnly);
     }
@@ -393,7 +393,7 @@ int main(int argc, char **argv)
     AlphaVideoSpec::configureRuntime();
     QApplication app(argc, argv);
     QCoreApplication::setLibraryPaths({QCoreApplication::applicationDirPath()});
-    app.setApplicationName("QtDesktopPetCharacterStudio");
+    app.setApplicationName("StellarPetCharacterStudio");
     app.setApplicationVersion(QStringLiteral(PET_VERSION));
     if (app.arguments().contains("--version"))
     {

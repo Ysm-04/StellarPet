@@ -2,6 +2,7 @@
 
 #include "../ai/AIDiagnostics.h"
 #include "../ai/AIProviderFactory.h"
+#include "../ai/MultimodalMessageCodec.h"
 #include "../util/Logger.h"
 #include "WebCapabilityDetector.h"
 #include "WebProtocolCodec.h"
@@ -89,6 +90,23 @@ bool WebChatManager::isBusy() const
 
 void WebChatManager::sendWebChat(const WebChatRequest &request, WebChatCallback callback)
 {
+    sendWebChatInternal(request, false, nullptr, std::move(callback));
+}
+
+void WebChatManager::sendStreamingWebChat(
+    const WebChatRequest &request,
+    StreamCallback streamCallback,
+    WebChatCallback callback)
+{
+    sendWebChatInternal(request, true, std::move(streamCallback), std::move(callback));
+}
+
+void WebChatManager::sendWebChatInternal(
+    const WebChatRequest &request,
+    bool stream,
+    StreamCallback streamCallback,
+    WebChatCallback callback)
+{
     if (isBusy())
     {
         if (callback)
@@ -99,6 +117,12 @@ void WebChatManager::sendWebChat(const WebChatRequest &request, WebChatCallback 
     }
 
     m_callback = std::move(callback);
+    m_streamCallback = std::move(streamCallback);
+    m_streaming = stream;
+    m_streamBuffer.clear();
+    m_streamRawBody.clear();
+    m_currentSseEvent.clear();
+
     AIConfig runtimeConfig = request.aiConfig;
     WebConfig webConfig = request.webConfig;
     const WebCapability capability = WebCapabilityDetector::detect(runtimeConfig, webConfig);
@@ -122,8 +146,22 @@ void WebChatManager::sendWebChat(const WebChatRequest &request, WebChatCallback 
         return;
     }
 
+    if (MultimodalMessageCodec::requestHasImageAttachments(request.chatRequest))
+    {
+        QString visionHint;
+        if (MultimodalMessageCodec::isKnownTextOnlyVisionTarget(
+                runtimeConfig,
+                capability.kind == WebProviderKind::DeepSeekWebTools,
+                &visionHint))
+        {
+            invokeCallback({false, false, {}, visionHint, {}, 0});
+            return;
+        }
+    }
+
     m_currentConfig = runtimeConfig;
     m_currentKind = capability.kind;
+    m_streamAccumulator.reset(capability.kind);
 
     if (capability.kind == WebProviderKind::OpenAIResponses)
     {
@@ -156,6 +194,7 @@ void WebChatManager::sendWebChat(const WebChatRequest &request, WebChatCallback 
 void WebChatManager::cancel()
 {
     m_callback = nullptr;
+    m_streamCallback = nullptr;
     QPointer<QNetworkReply> reply = m_currentReply;
     if (!reply.isNull())
     {
@@ -174,7 +213,7 @@ void WebChatManager::startOpenAIResponses(const WebChatRequest &request)
 {
     const QUrl url = WebProtocolCodec::buildOpenAIResponsesUrl(request.aiConfig);
     const QByteArray payload = QJsonDocument(
-        WebProtocolCodec::buildOpenAIResponsesPayload(request.chatRequest, request.aiConfig))
+        WebProtocolCodec::buildOpenAIResponsesPayload(request.chatRequest, request.aiConfig, m_streaming))
         .toJson(QJsonDocument::Compact);
     startRequest(url, payload, request.chatRequest.messages.size(), QByteArray("Bearer ") + request.aiConfig.apiKey.toUtf8());
 }
@@ -183,7 +222,7 @@ void WebChatManager::startOpenAIChatSearch(const WebChatRequest &request)
 {
     const QUrl url = WebProtocolCodec::buildOpenAIChatUrl(request.aiConfig);
     const QByteArray payload = QJsonDocument(
-        WebProtocolCodec::buildOpenAIChatSearchPayload(request.chatRequest, request.aiConfig))
+        WebProtocolCodec::buildOpenAIChatSearchPayload(request.chatRequest, request.aiConfig, m_streaming))
         .toJson(QJsonDocument::Compact);
     startRequest(url, payload, request.chatRequest.messages.size(), QByteArray("Bearer ") + request.aiConfig.apiKey.toUtf8());
 }
@@ -192,14 +231,14 @@ void WebChatManager::startDeepSeekWebTools(const WebChatRequest &request)
 {
     const QUrl url = WebProtocolCodec::buildOpenAIChatUrl(request.aiConfig);
     const QByteArray payload = QJsonDocument(
-        WebProtocolCodec::buildDeepSeekWebToolsPayload(request.chatRequest, request.aiConfig))
+        WebProtocolCodec::buildDeepSeekWebToolsPayload(request.chatRequest, request.aiConfig, m_streaming))
         .toJson(QJsonDocument::Compact);
     startRequest(url, payload, request.chatRequest.messages.size(), QByteArray("Bearer ") + request.aiConfig.apiKey.toUtf8());
 }
 
 void WebChatManager::startGeminiGrounding(const WebChatRequest &request)
 {
-    const QUrl url = WebProtocolCodec::buildGeminiGroundingUrl(request.aiConfig);
+    const QUrl url = WebProtocolCodec::buildGeminiGroundingUrl(request.aiConfig, m_streaming);
     const QByteArray payload = QJsonDocument(
         WebProtocolCodec::buildGeminiGroundingPayload(request.chatRequest, request.aiConfig))
         .toJson(QJsonDocument::Compact);
@@ -225,18 +264,110 @@ void WebChatManager::startRequest(const QUrl &url, const QByteArray &payload, in
     {
         networkRequest.setRawHeader("x-goog-api-key", m_currentConfig.apiKey.toUtf8());
     }
+    if (m_streaming)
+    {
+        networkRequest.setRawHeader("Accept", "text/event-stream");
+    }
 
-    Logger::info(QStringLiteral("Web chat request started: %1 kind=%2 messageCount=%3 payloadBytes=%4")
+    Logger::info(QStringLiteral("Web chat request started: %1 kind=%2 stream=%3 messageCount=%4 payloadBytes=%5")
         .arg(AIDiagnostics::diagnosticContext(m_currentConfig, url))
         .arg(WebCapabilityDetector::providerKindName(m_currentKind))
+        .arg(m_streaming ? QStringLiteral("true") : QStringLiteral("false"))
         .arg(QString::number(messageCount))
         .arg(QString::number(payload.size())));
 
     m_currentReply = m_networkManager.post(networkRequest, payload);
+    if (m_streaming)
+    {
+        m_readyReadConnection = QObject::connect(m_currentReply, &QNetworkReply::readyRead, [this]() {
+            handleStreamReadyRead();
+        });
+    }
     m_replyFinishedConnection = QObject::connect(m_currentReply, &QNetworkReply::finished, [this]() {
         finishReply();
     });
     m_timeoutTimer.start(qBound(3000, m_currentConfig.timeoutMs, 120000));
+}
+
+void WebChatManager::handleStreamReadyRead()
+{
+    if (m_currentReply.isNull())
+    {
+        return;
+    }
+
+    const QByteArray chunk = m_currentReply->readAll();
+    if (chunk.isEmpty())
+    {
+        return;
+    }
+
+    m_timeoutTimer.start(qBound(3000, m_currentConfig.timeoutMs, 120000));
+    m_streamRawBody.append(chunk);
+    m_streamBuffer.append(chunk);
+    processStreamBuffer();
+}
+
+bool WebChatManager::processStreamBuffer()
+{
+    while (true)
+    {
+        const int lineEnd = m_streamBuffer.indexOf('\n');
+        if (lineEnd < 0)
+        {
+            return true;
+        }
+
+        QByteArray line = m_streamBuffer.left(lineEnd);
+        m_streamBuffer.remove(0, lineEnd + 1);
+        if (line.endsWith('\r'))
+        {
+            line.chop(1);
+        }
+
+        if (line.trimmed().isEmpty())
+        {
+            m_currentSseEvent.clear();
+            continue;
+        }
+
+        if (line.startsWith(':'))
+        {
+            continue;
+        }
+
+        if (line.startsWith("event:"))
+        {
+            m_currentSseEvent = line.mid(6).trimmed();
+            continue;
+        }
+
+        if (!line.startsWith("data:"))
+        {
+            continue;
+        }
+
+        const QByteArray dataPayload = line.mid(5).trimmed();
+        QString delta;
+        QString errorMessage;
+        if (!m_streamAccumulator.feedSseEvent(m_currentSseEvent, dataPayload, &delta, &errorMessage))
+        {
+            const int httpStatus = m_currentReply.isNull()
+                ? 0
+                : m_currentReply->attribute(QNetworkRequest::HttpStatusCodeAttribute).toInt();
+            finishWithError(errorMessage, httpStatus);
+            return false;
+        }
+
+        if (!delta.isEmpty() && m_streamCallback)
+        {
+            m_streamCallback(delta);
+            if (m_currentReply.isNull())
+            {
+                return false;
+            }
+        }
+    }
 }
 
 void WebChatManager::finishReply()
@@ -247,31 +378,161 @@ void WebChatManager::finishReply()
     }
 
     QNetworkReply *reply = m_currentReply;
-    const QByteArray body = reply->readAll();
     WebChatResponse response;
-    if (m_currentKind == WebProviderKind::OpenAIResponses)
+    if (m_streaming)
     {
-        response = parseOpenAIResponse(reply, body);
-    }
-    else if (m_currentKind == WebProviderKind::OpenAIChatSearch)
-    {
-        response = parseOpenAIChatSearchResponse(reply, body);
-    }
-    else if (m_currentKind == WebProviderKind::DeepSeekWebTools)
-    {
-        response = parseDeepSeekWebToolsResponse(reply, body);
-    }
-    else if (m_currentKind == WebProviderKind::GeminiGrounding)
-    {
-        response = parseGeminiResponse(reply, body);
+        response = finishStreamingReply(reply);
+        if (m_currentReply.isNull())
+        {
+            return;
+        }
     }
     else
     {
-        response = {false, false, {}, QStringLiteral("未知联网 Provider。"), {}, 0};
+        const QByteArray body = reply->readAll();
+        if (m_currentKind == WebProviderKind::OpenAIResponses)
+        {
+            response = parseOpenAIResponse(reply, body);
+        }
+        else if (m_currentKind == WebProviderKind::OpenAIChatSearch)
+        {
+            response = parseOpenAIChatSearchResponse(reply, body);
+        }
+        else if (m_currentKind == WebProviderKind::DeepSeekWebTools)
+        {
+            response = parseDeepSeekWebToolsResponse(reply, body);
+        }
+        else if (m_currentKind == WebProviderKind::GeminiGrounding)
+        {
+            response = parseGeminiResponse(reply, body);
+        }
+        else
+        {
+            response = {false, false, {}, QStringLiteral("未知联网 Provider。"), {}, 0};
+        }
     }
 
     clearReply();
     invokeCallback(response);
+}
+
+WebChatResponse WebChatManager::finishStreamingReply(QNetworkReply *reply)
+{
+    const QByteArray body = reply->readAll();
+    if (!body.isEmpty())
+    {
+        m_streamRawBody.append(body);
+        if (reply->error() == QNetworkReply::NoError)
+        {
+            m_streamBuffer.append(body);
+        }
+    }
+
+    if (reply->error() == QNetworkReply::NoError)
+    {
+        if (!processStreamBuffer() || m_currentReply.isNull())
+        {
+            return {};
+        }
+        if (!m_streamBuffer.trimmed().isEmpty())
+        {
+            m_streamBuffer.append('\n');
+            if (!processStreamBuffer() || m_currentReply.isNull())
+            {
+                return {};
+            }
+        }
+    }
+
+    const int httpStatus = reply->attribute(QNetworkRequest::HttpStatusCodeAttribute).toInt();
+    const QString context = AIDiagnostics::diagnosticContext(m_currentConfig, reply->request().url());
+    const QString protocolLabel = WebCapabilityDetector::providerKindName(m_currentKind);
+
+    if (reply->error() != QNetworkReply::NoError)
+    {
+        if (m_streamAccumulator.isDone() && m_streamAccumulator.hasContent())
+        {
+            QString tailDelta;
+            const WebChatResponse finalized = m_streamAccumulator.finalize(httpStatus, &tailDelta);
+            if (!tailDelta.isEmpty() && m_streamCallback)
+            {
+                m_streamCallback(tailDelta);
+            }
+            Logger::info(QStringLiteral("Web chat stream completed (after close): %1 kind=%2 httpStatus=%3 responseChars=%4 citations=%5 usedWeb=%6")
+                .arg(context, protocolLabel)
+                .arg(httpStatus)
+                .arg(QString::number(finalized.content.size()))
+                .arg(QString::number(finalized.citations.size()))
+                .arg(finalized.usedWeb ? QStringLiteral("true") : QStringLiteral("false")));
+            return finalized;
+        }
+
+        const QString bodyError = AIDiagnostics::errorMessageFromBody(m_streamRawBody);
+        Logger::warning(QStringLiteral("Web chat stream network error: %1 kind=%2 qtError=%3 errorString=\"%4\" httpStatus=%5 bodySummary=\"%6\"")
+            .arg(context, protocolLabel)
+            .arg(static_cast<int>(reply->error()))
+            .arg(AIDiagnostics::oneLine(reply->errorString()))
+            .arg(httpStatus)
+            .arg(AIDiagnostics::responseBodySummary(m_streamRawBody)));
+        return {false, false, {}, bodyError.isEmpty() ? reply->errorString() : bodyError, {}, httpStatus};
+    }
+
+    if (!m_streamAccumulator.sawSseData())
+    {
+        WebChatResponse fallback;
+        if (m_currentKind == WebProviderKind::OpenAIResponses)
+        {
+            fallback = parseOpenAIResponse(reply, m_streamRawBody);
+        }
+        else if (m_currentKind == WebProviderKind::OpenAIChatSearch)
+        {
+            fallback = parseOpenAIChatSearchResponse(reply, m_streamRawBody);
+        }
+        else if (m_currentKind == WebProviderKind::DeepSeekWebTools)
+        {
+            fallback = parseDeepSeekWebToolsResponse(reply, m_streamRawBody);
+        }
+        else if (m_currentKind == WebProviderKind::GeminiGrounding)
+        {
+            fallback = parseGeminiResponse(reply, m_streamRawBody);
+        }
+        else
+        {
+            fallback = {false, false, {}, QStringLiteral("未知联网 Provider。"), {}, httpStatus};
+        }
+
+        if (fallback.success && !fallback.content.isEmpty() && m_streamCallback)
+        {
+            m_streamCallback(fallback.content);
+        }
+        return fallback;
+    }
+
+    QString tailDelta;
+    const WebChatResponse response = m_streamAccumulator.finalize(httpStatus, &tailDelta);
+    if (!tailDelta.isEmpty() && m_streamCallback)
+    {
+        m_streamCallback(tailDelta);
+    }
+
+    if (response.success)
+    {
+        Logger::info(QStringLiteral("Web chat stream completed: %1 kind=%2 httpStatus=%3 responseChars=%4 citations=%5 usedWeb=%6")
+            .arg(context, protocolLabel)
+            .arg(httpStatus)
+            .arg(QString::number(response.content.size()))
+            .arg(QString::number(response.citations.size()))
+            .arg(response.usedWeb ? QStringLiteral("true") : QStringLiteral("false")));
+    }
+    else
+    {
+        Logger::warning(QStringLiteral("Web chat stream empty/failed: %1 kind=%2 httpStatus=%3 error=\"%4\" bodySummary=\"%5\"")
+            .arg(context, protocolLabel)
+            .arg(httpStatus)
+            .arg(AIDiagnostics::safeTextSummary(response.errorMessage))
+            .arg(AIDiagnostics::responseBodySummary(m_streamRawBody)));
+    }
+    return response;
 }
 
 void WebChatManager::finishWithError(const QString &message, int httpStatus)
@@ -294,6 +555,8 @@ void WebChatManager::finishWithError(const QString &message, int httpStatus)
 
 void WebChatManager::invokeCallback(const WebChatResponse &response)
 {
+    m_streamCallback = nullptr;
+    m_streaming = false;
     if (!m_callback)
     {
         return;
@@ -307,6 +570,11 @@ void WebChatManager::invokeCallback(const WebChatResponse &response)
 void WebChatManager::clearReply()
 {
     m_timeoutTimer.stop();
+    if (m_readyReadConnection)
+    {
+        QObject::disconnect(m_readyReadConnection);
+        m_readyReadConnection = {};
+    }
     if (m_replyFinishedConnection)
     {
         QObject::disconnect(m_replyFinishedConnection);
@@ -319,6 +587,11 @@ void WebChatManager::clearReply()
         m_currentReply.clear();
     }
     m_currentKind = WebProviderKind::None;
+    m_streaming = false;
+    m_streamBuffer.clear();
+    m_streamRawBody.clear();
+    m_currentSseEvent.clear();
+    m_streamAccumulator.reset(WebProviderKind::None);
 }
 
 WebChatResponse WebChatManager::parseOpenAIResponse(QNetworkReply *reply, const QByteArray &body) const

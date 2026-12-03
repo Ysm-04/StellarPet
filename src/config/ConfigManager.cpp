@@ -1,5 +1,6 @@
 #include "ConfigManager.h"
 
+#include "../system/DesktopShortcutController.h"
 #include "../util/Logger.h"
 
 #include <QDateTime>
@@ -10,6 +11,7 @@
 #include <QJsonObject>
 #include <QJsonParseError>
 #include <QJsonValue>
+#include <QSaveFile>
 #include <QStandardPaths>
 #include <QtGlobal>
 
@@ -26,6 +28,11 @@ QJsonObject windowObjectFromConfig(const AppConfig &config)
     QJsonObject window;
     window.insert(QStringLiteral("x"), config.windowPosition.x());
     window.insert(QStringLiteral("y"), config.windowPosition.y());
+    if (config.hasChatInputPosition)
+    {
+        window.insert(QStringLiteral("chatInputX"), config.chatInputPosition.x());
+        window.insert(QStringLiteral("chatInputY"), config.chatInputPosition.y());
+    }
     window.insert(QStringLiteral("alwaysOnTop"), config.alwaysOnTop);
     window.insert(QStringLiteral("scale"), config.scale);
     return window;
@@ -109,11 +116,37 @@ QJsonObject agentBridgeObjectFromConfig(const AppConfig &config)
     QJsonObject agentBridge;
     agentBridge.insert(QStringLiteral("enableAgentBridge"), config.enableAgentBridge);
     agentBridge.insert(QStringLiteral("showAgentStatusBar"), config.showAgentStatusBar);
+    agentBridge.insert(QStringLiteral("pinAgentStatusBar"), config.pinAgentStatusBar);
     agentBridge.insert(
         QStringLiteral("agentBubbleNotifyLevel"),
         normalizedAgentBubbleNotifyLevel(config.agentBubbleNotifyLevel));
     agentBridge.insert(QStringLiteral("agentAlertSoundEnabled"), config.agentAlertSoundEnabled);
     return agentBridge;
+}
+
+QString normalizedVisionProviderMode(const QString &value)
+{
+    const QString lowered = value.trimmed().toLower();
+    if (lowered == QStringLiteral("openai")
+        || lowered == QStringLiteral("google")
+        || lowered == QStringLiteral("deepseek")
+        || lowered == QStringLiteral("custom"))
+    {
+        return lowered;
+    }
+
+    return QStringLiteral("follow");
+}
+
+QJsonObject visionAndShortcutsObjectFromConfig(const AppConfig &config)
+{
+    QJsonObject obj;
+    obj.insert(QStringLiteral("enableGlobalShortcuts"), config.enableGlobalShortcuts);
+    obj.insert(QStringLiteral("toggleChatShortcut"), config.toggleChatShortcut.trimmed());
+    obj.insert(QStringLiteral("captureScreenShortcut"), config.captureScreenShortcut.trimmed());
+    obj.insert(QStringLiteral("visionProviderMode"), normalizedVisionProviderMode(config.visionProviderMode));
+    obj.insert(QStringLiteral("visionModelOverride"), config.visionModelOverride.trimmed());
+    return obj;
 }
 
 QString normalizedProviderName(const QString &provider)
@@ -247,6 +280,14 @@ AppConfig ConfigManager::loadAppConfig() const
             window.value(QStringLiteral("x")).toInt(config.windowPosition.x()),
             window.value(QStringLiteral("y")).toInt(config.windowPosition.y()));
         config.hasWindowPosition = true;
+    }
+
+    if (window.contains(QStringLiteral("chatInputX")) && window.contains(QStringLiteral("chatInputY")))
+    {
+        config.chatInputPosition = QPoint(
+            window.value(QStringLiteral("chatInputX")).toInt(),
+            window.value(QStringLiteral("chatInputY")).toInt());
+        config.hasChatInputPosition = true;
     }
 
     if (window.contains(QStringLiteral("alwaysOnTop")))
@@ -412,6 +453,11 @@ AppConfig ConfigManager::loadAppConfig() const
         config.showAgentStatusBar = agentBridge.value(QStringLiteral("showAgentStatusBar")).toBool(config.showAgentStatusBar);
     }
 
+    if (agentBridge.contains(QStringLiteral("pinAgentStatusBar")))
+    {
+        config.pinAgentStatusBar = agentBridge.value(QStringLiteral("pinAgentStatusBar")).toBool(config.pinAgentStatusBar);
+    }
+
     if (agentBridge.contains(QStringLiteral("agentBubbleNotifyLevel")))
     {
         config.agentBubbleNotifyLevel = normalizedAgentBubbleNotifyLevel(
@@ -421,6 +467,47 @@ AppConfig ConfigManager::loadAppConfig() const
     if (agentBridge.contains(QStringLiteral("agentAlertSoundEnabled")))
     {
         config.agentAlertSoundEnabled = agentBridge.value(QStringLiteral("agentAlertSoundEnabled")).toBool(config.agentAlertSoundEnabled);
+    }
+
+    const QJsonObject visionAndShortcuts = root.value(QStringLiteral("visionAndShortcuts")).toObject();
+    if (visionAndShortcuts.contains(QStringLiteral("enableGlobalShortcuts")))
+    {
+        config.enableGlobalShortcuts = visionAndShortcuts.value(QStringLiteral("enableGlobalShortcuts")).toBool(config.enableGlobalShortcuts);
+    }
+    if (visionAndShortcuts.contains(QStringLiteral("toggleChatShortcut")))
+    {
+        const QString rawToggle = visionAndShortcuts.value(QStringLiteral("toggleChatShortcut")).toString().trimmed();
+        if (rawToggle.isEmpty())
+        {
+            config.toggleChatShortcut.clear();
+        }
+        else
+        {
+            const QString normalized = DesktopShortcutController::normalizeShortcutText(rawToggle);
+            config.toggleChatShortcut = normalized.isEmpty() ? config.toggleChatShortcut : normalized;
+        }
+    }
+    if (visionAndShortcuts.contains(QStringLiteral("captureScreenShortcut")))
+    {
+        const QString rawCapture = visionAndShortcuts.value(QStringLiteral("captureScreenShortcut")).toString().trimmed();
+        if (rawCapture.isEmpty())
+        {
+            config.captureScreenShortcut.clear();
+        }
+        else
+        {
+            const QString normalized = DesktopShortcutController::normalizeShortcutText(rawCapture);
+            config.captureScreenShortcut = normalized.isEmpty() ? config.captureScreenShortcut : normalized;
+        }
+    }
+    if (visionAndShortcuts.contains(QStringLiteral("visionProviderMode")))
+    {
+        config.visionProviderMode = normalizedVisionProviderMode(
+            visionAndShortcuts.value(QStringLiteral("visionProviderMode")).toString(config.visionProviderMode));
+    }
+    if (visionAndShortcuts.contains(QStringLiteral("visionModelOverride")))
+    {
+        config.visionModelOverride = visionAndShortcuts.value(QStringLiteral("visionModelOverride")).toString().trimmed();
     }
 
     return config;
@@ -515,16 +602,24 @@ bool ConfigManager::saveAppConfig(const AppConfig &config) const
     root.insert(QStringLiteral("reminder"), reminderObjectFromConfig(config));
     root.insert(QStringLiteral("interaction"), interactionObjectFromConfig(config));
     root.insert(QStringLiteral("agentBridge"), agentBridgeObjectFromConfig(config));
+    root.insert(QStringLiteral("visionAndShortcuts"), visionAndShortcutsObjectFromConfig(config));
 
-    QFile file(appConfigPath());
+    QSaveFile file(appConfigPath());
     if (!file.open(QIODevice::WriteOnly | QIODevice::Truncate))
     {
         Logger::warning(QStringLiteral("Unable to open app config for writing."));
         return false;
     }
 
-    const QJsonDocument document(root);
-    return file.write(document.toJson(QJsonDocument::Indented)) >= 0;
+    const QByteArray payload = QJsonDocument(root).toJson(QJsonDocument::Indented);
+    if (file.write(payload) != payload.size() || !file.commit())
+    {
+        file.cancelWriting();
+        Logger::warning(QStringLiteral("Unable to commit app config atomically."));
+        return false;
+    }
+
+    return true;
 }
 
 bool ConfigManager::saveAIConfigStore(const AIConfigStore &store) const
@@ -537,15 +632,22 @@ bool ConfigManager::saveAIConfigStore(const AIConfigStore &store) const
         return false;
     }
 
-    QFile file(aiConfigPath());
+    QSaveFile file(aiConfigPath());
     if (!file.open(QIODevice::WriteOnly | QIODevice::Truncate))
     {
         Logger::warning(QStringLiteral("Unable to open AI config for writing."));
         return false;
     }
 
-    const QJsonDocument document(objectFromAIConfigStore(store));
-    return file.write(document.toJson(QJsonDocument::Indented)) >= 0;
+    const QByteArray payload = QJsonDocument(objectFromAIConfigStore(store)).toJson(QJsonDocument::Indented);
+    if (file.write(payload) != payload.size() || !file.commit())
+    {
+        file.cancelWriting();
+        Logger::warning(QStringLiteral("Unable to commit AI config atomically."));
+        return false;
+    }
+
+    return true;
 }
 
 QString ConfigManager::appConfigPath() const

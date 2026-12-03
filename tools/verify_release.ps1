@@ -80,7 +80,7 @@ function Get-PeDependencies {
 $root = [System.IO.Path]::GetFullPath($PackageRoot).TrimEnd('\', '/')
 if (-not (Test-Path -LiteralPath $root -PathType Container)) { throw "Package directory not found: $root" }
 $requiredFiles = @(
-    "QtDesktopPet.exe", "QtDesktopPetBridge.exe",
+    "StellarPet.exe", "StellarPetBridge.exe",
     "Qt6Core.dll", "Qt6Gui.dll", "Qt6Widgets.dll", "Qt6Network.dll", "Qt6Multimedia.dll",
     "platforms\qwindows.dll", "tls\qschannelbackend.dll", "qt.conf",
     "resources\characters\shiroko\character.json", "resources\icons\app_icon.ico",
@@ -173,7 +173,7 @@ if ((Get-FileHash -LiteralPath (Join-Path $root "third_party\webp\libwebp-source
 # A fresh bridge process must start using only packaged DLLs and Windows.
 # --help touches neither user configuration nor the running pet.
 $startInfo = New-Object System.Diagnostics.ProcessStartInfo
-$startInfo.FileName = Join-Path $root "QtDesktopPetBridge.exe"
+$startInfo.FileName = Join-Path $root "StellarPetBridge.exe"
 $startInfo.Arguments = "--help"
 $startInfo.WorkingDirectory = $root
 $startInfo.UseShellExecute = $false
@@ -205,7 +205,7 @@ try {
 
 # The actual GUI executable must decode WebP using app-local plugins, before it
 # touches single-instance IPC or personal configuration.
-$startInfo.FileName = Join-Path $root "QtDesktopPet.exe"
+$startInfo.FileName = Join-Path $root "StellarPet.exe"
 $startInfo.Arguments = "--check-webp-runtime"
 $process = New-Object System.Diagnostics.Process
 $process.StartInfo = $startInfo

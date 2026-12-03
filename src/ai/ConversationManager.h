@@ -17,11 +17,15 @@ public:
     using ArchiveHistoryLoader = std::function<QVector<ChatMessage>()>;
     using LongTermMemoryLoader = std::function<QVector<LongTermMemoryItem>()>;
 
+    static constexpr int MaxRetainedImageTurns = 5;
+    static constexpr int MaxRetainedHistoryImages = 4;
+
     ConversationManager();
     ~ConversationManager();
 
     bool isBusy() const;
     bool hasHistory() const;
+    bool hasPendingHistoryImages() const;
     QVector<ChatMessage> history() const;
     QVector<ChatMessage> fullHistory() const;
     int prunedHistoryMessageCount() const;
@@ -44,15 +48,30 @@ public:
     static QString fixedCapabilityPrompt();
     bool setProvider(std::unique_ptr<LLMProvider> provider);
     ChatRequest buildRequestForUserMessage(const QString &message) const;
+    ChatRequest buildRequestForUserMessage(
+        const QString &message,
+        const QVector<ChatAttachment> &attachments,
+        bool includeHistoryAttachments = true) const;
     void appendExternalExchange(const QString &userMessage, const QString &assistantMessage);
+    void appendExternalExchange(
+        const QString &userMessage,
+        const QString &assistantMessage,
+        const QVector<ChatAttachment> &userAttachments);
     void sendUserMessageStreaming(const QString &message, StreamCallback streamCallback, ResponseCallback callback);
+    void sendUserMessageStreaming(
+        const QString &message,
+        const QVector<ChatAttachment> &attachments,
+        StreamCallback streamCallback,
+        ResponseCallback callback);
+    void clearHistoryAttachments();
     void cancel();
     void clear();
 
 private:
-    ChatRequest buildRequest(const ChatMessage &userMessage) const;
+    ChatRequest buildRequest(const ChatMessage &userMessage, bool includeHistoryAttachments = true) const;
     void appendExchange(const ChatMessage &userMessage, const ChatMessage &assistantMessage);
     void pruneHistory();
+    void pruneAttachmentPayloadsInHistory();
     int normalizedStoredHistoryLimit() const;
 
     std::unique_ptr<LLMProvider> m_provider;

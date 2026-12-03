@@ -21,6 +21,7 @@ class QCheckBox;
 class QCloseEvent;
 class QComboBox;
 class QDoubleSpinBox;
+class QKeySequenceEdit;
 class QLabel;
 class QLineEdit;
 class QListWidget;
@@ -66,6 +67,7 @@ public:
     AppConfig appConfig() const;
     WeatherConfig weatherConfig() const;
     WebConfig webConfig() const;
+    void setRuntimeShortcutStatusSummary(const QString &summary);
 
 protected:
     void accept() override;
@@ -140,6 +142,8 @@ private:
     void testSelectedReminderSound();
     void testWeatherDefaultCity();
     void refreshWebCapabilityStatus();
+    void syncWebModeControlsForProvider(const QString &provider);
+    void cacheCurrentProviderWebMode();
     void testWebMode();
     void refreshAgentHookStatuses();
     void handleInstallOrFixAgentHook(AgentHookTarget target);
@@ -147,6 +151,7 @@ private:
     void openAgentTemplatesDirectory();
     void testAgentBridgeConnection();
     void setAgentHookActionStatus(const QString &message, const QString &state = QString());
+    void updateShortcutAndVisionUiState();
 
     QComboBox *m_providerComboBox = nullptr;
     QLabel *m_protocolRowLabel = nullptr;
@@ -205,6 +210,7 @@ private:
     QCheckBox *m_webEnabledCheckBox = nullptr;
     QCheckBox *m_webRememberToggleCheckBox = nullptr;
     QCheckBox *m_webDefaultOnCheckBox = nullptr;
+    QLabel *m_webProviderModeRowLabel = nullptr;
     QComboBox *m_webProviderModeComboBox = nullptr;
     QSpinBox *m_webTimeoutSpinBox = nullptr;
     QCheckBox *m_webShowCitationsCheckBox = nullptr;
@@ -229,8 +235,23 @@ private:
     QSpinBox *m_sedentaryReminderMinutesSpinBox = nullptr;
     QCheckBox *m_enableAgentBridgeCheckBox = nullptr;
     QCheckBox *m_showAgentStatusBarCheckBox = nullptr;
+    QCheckBox *m_pinAgentStatusBarCheckBox = nullptr;
     QComboBox *m_agentBubbleNotifyLevelComboBox = nullptr;
     QCheckBox *m_agentAlertSoundEnabledCheckBox = nullptr;
+    QCheckBox *m_enableGlobalShortcutsCheckBox = nullptr;
+    QKeySequenceEdit *m_toggleChatShortcutEdit = nullptr;
+    QPushButton *m_clearToggleChatShortcutButton = nullptr;
+    QPushButton *m_resetToggleChatShortcutButton = nullptr;
+    QKeySequenceEdit *m_captureScreenShortcutEdit = nullptr;
+    QPushButton *m_clearCaptureShortcutButton = nullptr;
+    QPushButton *m_resetCaptureShortcutButton = nullptr;
+    QLabel *m_shortcutStatusHintLabel = nullptr;
+    QComboBox *m_visionProviderModeComboBox = nullptr;
+    QLineEdit *m_visionModelOverrideEdit = nullptr;
+    QPushButton *m_resetChatInputPositionButton = nullptr;
+    QLabel *m_chatInputPositionStatusLabel = nullptr;
+    QString m_runtimeShortcutStatusSummary;
+    bool m_chatInputPositionResetRequested = false;
     QLabel *m_codexHookNameLabel = nullptr;
     QLabel *m_codexHookStatusLabel = nullptr;
     QPushButton *m_codexHookInstallButton = nullptr;
@@ -238,6 +259,10 @@ private:
     QLabel *m_antigravityHookStatusLabel = nullptr;
     QPushButton *m_antigravityHookInstallButton = nullptr;
     QPushButton *m_antigravityHookUninstallButton = nullptr;
+    QLabel *m_dshHookNameLabel = nullptr;
+    QLabel *m_dshHookStatusLabel = nullptr;
+    QPushButton *m_dshHookInstallButton = nullptr;
+    QPushButton *m_dshHookUninstallButton = nullptr;
     QPushButton *m_openDshTemplatesButton = nullptr;
     QPushButton *m_refreshAgentHookButton = nullptr;
     QPushButton *m_testAgentBridgeButton = nullptr;

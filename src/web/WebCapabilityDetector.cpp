@@ -19,6 +19,20 @@ bool isOfficialHost(const QString &baseUrl, const QString &expectedHost)
         && url.host().compare(expectedHost, Qt::CaseInsensitive) == 0;
 }
 
+bool isDashScopeCompatibleHost(const QString &baseUrl)
+{
+    const QUrl url(baseUrl.trimmed());
+    const QString scheme = url.scheme().toLower();
+    if (!url.isValid() || (scheme != QStringLiteral("https") && scheme != QStringLiteral("http")))
+    {
+        return false;
+    }
+
+    const QString host = url.host();
+    return host.compare(QStringLiteral("dashscope.aliyuncs.com"), Qt::CaseInsensitive) == 0
+        || host.compare(QStringLiteral("dashscope-intl.aliyuncs.com"), Qt::CaseInsensitive) == 0;
+}
+
 bool isOpenAICompatibleProtocol(const AIConfig &config)
 {
     return config.protocol == QStringLiteral("openai-compatible");
@@ -235,13 +249,12 @@ WebCapability detect(const AIConfig &config, const WebConfig &webConfig)
         };
     }
 
-    const QString mode = normalizedProviderMode(webConfig.providerMode);
+    const QString provider = normalizedProviderName(config.provider);
+    const QString mode = normalizedProviderMode(webConfig.modeForProvider(provider));
     if (mode != QStringLiteral("auto"))
     {
         return detectManualMode(config, mode);
     }
-
-    const QString provider = normalizedProviderName(config.provider);
 
     if (isGeminiProtocol(config))
     {
@@ -265,6 +278,21 @@ WebCapability detect(const AIConfig &config, const WebConfig &webConfig)
             WebProviderKind::GeminiGrounding,
             QStringLiteral("Gemini 协议联网可用（中转/自定义）"),
             QStringLiteral("当前为 Gemini 原生协议自定义/中转地址，将尝试发送 Google Search 联网参数，建议先在设置页点击“测试联网模式”确认。")
+        };
+    }
+
+    if (isOpenAICompatibleProtocol(config) && isDashScopeCompatibleHost(config.baseUrl))
+    {
+        if (!hasCompleteAIConfig(config))
+        {
+            return missingAIConfigCapability();
+        }
+
+        return {
+            true,
+            WebProviderKind::OpenAIResponses,
+            QStringLiteral("阿里百炼 Responses 联网能力可用"),
+            QStringLiteral("当前阿里百炼兼容接口自动启用 OpenAI Responses 联网（/responses + web_search）。")
         };
     }
 

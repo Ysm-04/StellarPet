@@ -8,6 +8,7 @@
 #include <QElapsedTimer>
 #include <QJsonDocument>
 #include <QLocalSocket>
+#include <QString>
 #include <QThread>
 #include <QtGlobal>
 
@@ -24,7 +25,7 @@
 
 namespace
 {
-constexpr int BridgeMaxStdinBytes = 32 * 1024;
+constexpr int BridgeMaxStdinBytes = 256 * 1024;
 constexpr int BridgeDefaultTimeoutMs = 250;
 constexpr int BridgeMinTimeoutMs = 50;
 constexpr int BridgeMaxTimeoutMs = 3000;
@@ -76,6 +77,26 @@ QByteArray readNonBlockingStdinIfPiped()
         result.append(buffer, static_cast<int>(bytesRead));
         if (QJsonDocument::fromJson(result).isObject()) break;
     }
+
+    if (result.size() >= BridgeMaxStdinBytes && fileType == FILE_TYPE_PIPE)
+    {
+        // 超长 stdin 超过上限后，短暂排空管内剩余字节避免写端遇到 broken pipe 报错
+        QElapsedTimer drainDeadline;
+        drainDeadline.start();
+        while (drainDeadline.elapsed() < 60)
+        {
+            DWORD availableBytes = 0;
+            if (!PeekNamedPipe(stdinHandle, nullptr, 0, nullptr, &availableBytes, nullptr) || availableBytes == 0)
+            {
+                break;
+            }
+            DWORD bytesRead = 0;
+            if (!ReadFile(stdinHandle, buffer, static_cast<DWORD>(sizeof(buffer)), &bytesRead, nullptr) || bytesRead == 0)
+            {
+                break;
+            }
+        }
+    }
 #else
     if (isatty(fileno(stdin)) != 0)
     {
@@ -100,7 +121,7 @@ QByteArray readNonBlockingStdinIfPiped()
 
 void writeStdoutResponseIfRequested(const QString &stdoutJson)
 {
-    const QString trimmed = stdoutJson.trimmed();
+    const QString trimmed = AgentStatusCodec::normalizeHookStdoutJson(stdoutJson);
     if (trimmed.isEmpty())
     {
         return;
@@ -155,19 +176,19 @@ bool sendEventToDesktopPet(const AgentStatusEvent &event, const QString &pipeNam
 int main(int argc, char *argv[])
 {
     QCoreApplication app(argc, argv);
-    QCoreApplication::setApplicationName(QStringLiteral("QtDesktopPetBridge"));
+    QCoreApplication::setApplicationName(QStringLiteral("StellarPetBridge"));
     QCoreApplication::setApplicationVersion(QStringLiteral(PET_VERSION));
     // Avoid Qt's Windows message-box fallback when the launcher has no console.
     // Version probes must never show UI or contact the production Agent pipe.
     if (app.arguments().contains(QStringLiteral("--version")) || app.arguments().contains(QStringLiteral("-v")))
     {
-        std::fputs("QtDesktopPetBridge " PET_VERSION "\n", stdout);
+        std::fputs("StellarPetBridge " PET_VERSION "\n", stdout);
         std::fflush(stdout);
         return 0;
     }
 
     QCommandLineParser parser;
-    parser.setApplicationDescription(QStringLiteral("Lightweight status bridge for QtDesktopPet v1 agent IPC."));
+    parser.setApplicationDescription(QStringLiteral("Lightweight status bridge for StellarPet v1 agent IPC."));
     parser.addHelpOption();
     parser.addVersionOption();
 
@@ -178,7 +199,7 @@ int main(int argc, char *argv[])
         QStringLiteral("custom"));
     const QCommandLineOption stateOption(
         QStringLiteral("state"),
-        QStringLiteral("Agent state (working, needs_input, done, error, idle)."),
+        QStringLiteral("Agent state (working, needs_input, paused, done, error, idle)."),
         QStringLiteral("state"),
         QStringLiteral("working"));
     const QCommandLineOption sessionOption(
@@ -220,7 +241,7 @@ int main(int argc, char *argv[])
         QString::number(BridgeDefaultTimeoutMs));
     const QCommandLineOption strictOption(
         QStringLiteral("strict"),
-        QStringLiteral("Return non-zero exit code if QtDesktopPet IPC server is unreachable."));
+        QStringLiteral("Return non-zero exit code if StellarPet IPC server is unreachable."));
 
     parser.addOption(sourceOption);
     parser.addOption(stateOption);
@@ -248,6 +269,7 @@ int main(int argc, char *argv[])
 
     bool ttlOk = false;
     const int parsedTtl = parser.value(ttlOption).toInt(&ttlOk);
+    event.hasExplicitTtl = parser.isSet(ttlOption);
     event.ttlSec = ttlOk
         ? qBound(AgentStatusMinTtlSec, parsedTtl, AgentStatusMaxTtlSec)
         : AgentStatusDefaultTtlSec;
@@ -274,6 +296,25 @@ int main(int argc, char *argv[])
         if (!stdinBytes.isEmpty())
         {
             AgentStatusCodec::enrichEventFromHookStdin(&event, stdinBytes, explicitStateProvided);
+        }
+    }
+
+    if (event.ignored)
+    {
+        writeStdoutResponseIfRequested(stdoutJson);
+        return 0;
+    }
+
+    const QVector<quint32> bridgeAncestry = AgentStatusCodec::collectCurrentProcessAncestryPids();
+    for (const quint32 pid : bridgeAncestry)
+    {
+        if (pid > 0 && !event.hostPids.contains(pid))
+        {
+            event.hostPids.append(pid);
+            if (event.hostPids.size() >= 12)
+            {
+                break;
+            }
         }
     }
 

@@ -12,6 +12,6 @@
 
 当前 Qt 6.5.3 在真实素材上出现硬解 surface pool 耗尽，因此产品默认软件解码以保证当前验证路径稳定，可能增加 CPU 开销。此默认仅在程序进程内设置，不改系统环境；开发者显式传入硬件解码环境变量时保留其覆盖，但硬解稳定性未验收。
 
-完整包附带 Qt 视频后端及运行库，无需另装 FFmpeg 命令行、Python、Qt 或编译器。源码开发输出须用匹配 Kit 的 `windeployqt` 部署。`QtDesktopPet.exe --check-video-runtime` 在单实例/个人配置之前解码本样本，自检成功输出 `VIDEO_RUNTIME_PASS`；不会打开已有桌宠。
+完整包附带 Qt 视频后端及运行库，无需另装 FFmpeg 命令行、Python、Qt 或编译器。源码开发输出须用匹配 Kit 的 `windeployqt` 部署。`StellarPet.exe --check-video-runtime` 在单实例/个人配置之前解码本样本，自检成功输出 `VIDEO_RUNTIME_PASS`；不会打开已有桌宠。
 
 样本生成器仅在开发仓库 `internal/qa/scripts/make_alpha_video_fixtures.py`，编码器仅为开发测试依赖。作者向导和正式批量素材转换工具仍留 B6。

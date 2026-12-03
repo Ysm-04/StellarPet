@@ -1,11 +1,11 @@
 # 角色工坊使用说明
 
-角色工坊是 StellarPet 的独立角色作者工具，图形界面程序为 `QtDesktopPetCharacterStudio.exe`，命令行程序为 `QtDesktopPetCharacterTool.exe`。它将已有素材转换为可导入桌宠的角色包，不生成新动作，也不做 AI 补帧。
+角色工坊是 StellarPet 的独立角色作者工具，图形界面程序为 `StellarPetCharacterStudio.exe`，命令行程序为 `StellarPetCharacterTool.exe`。它将已有素材转换为可导入桌宠的角色包，不生成新动作，也不做 AI 补帧。
 
 ## 下载、解压和启动
 
-1. 在版本发布页面另外下载 `QtDesktopPet-CharacterStudio-0.3.1-windows-x64.zip`。普通桌宠安装包不包含工坊和作者编码器。
-2. 将作者包完整解压到固定目录，再双击 `QtDesktopPetCharacterStudio.exe`。不要从压缩包内部运行，也不要只复制 EXE。
+1. 在版本发布页面另外下载 `StellarPet-CharacterStudio-0.4.0-windows-x64.zip`。普通桌宠安装包不包含工坊和作者编码器。
+2. 将作者包完整解压到固定目录，再双击 `StellarPetCharacterStudio.exe`。不要从压缩包内部运行，也不要只复制 EXE。
 3. 保留同目录的 DLL、Qt 插件、`encoder/`、许可证及源码材料。作者包已自带 Qt、Windows C++ 运行库、固定 FFmpeg/ffprobe，用户无需安装 Python、Node、FFmpeg 或 Qt。
 
 ## 准备哪种素材
@@ -71,10 +71,10 @@
 需要批量处理时，可以在作者包目录打开 PowerShell，先运行依赖自检，再探测、转换和验证：
 
 ```powershell
-.\QtDesktopPetCharacterTool.exe self-check
-.\QtDesktopPetCharacterTool.exe probe --input D:\art\role
-.\QtDesktopPetCharacterTool.exe convert --recipe D:\art\task.json
-.\QtDesktopPetCharacterTool.exe validate --input D:\art\exported-role
+.\StellarPetCharacterTool.exe self-check
+.\StellarPetCharacterTool.exe probe --input D:\art\role
+.\StellarPetCharacterTool.exe convert --recipe D:\art\task.json
+.\StellarPetCharacterTool.exe validate --input D:\art\exported-role
 ```
 
 示例配方：

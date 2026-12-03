@@ -2,7 +2,7 @@
   "schemaVersion": 2,
   "id": "alpha-video-demo",
   "displayName": "透明视频 · 合成验证",
-  "author": "QtDesktopPet",
+  "author": "StellarPet",
   "version": "1.0.0",
   "defaultState": "idle",
   "base": {"width": 256, "height": 256},

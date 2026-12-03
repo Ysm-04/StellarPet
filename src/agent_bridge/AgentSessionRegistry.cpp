@@ -12,7 +12,19 @@ constexpr qint64 DebounceWindowMs = 200;
 
 qint64 retentionMsForEvent(const AgentStatusEvent &event)
 {
-    const int boundedTtl = qBound(AgentStatusMinTtlSec, event.ttlSec, AgentStatusMaxTtlSec);
+    int defaultOrEventTtl = event.ttlSec;
+    if (!event.hasExplicitTtl && event.ttlSec == AgentStatusDefaultTtlSec)
+    {
+        if (event.state == AgentState::NeedsInput)
+        {
+            defaultOrEventTtl = AgentStatusNeedsInputTtlSec;
+        }
+        else if (event.state == AgentState::Paused)
+        {
+            defaultOrEventTtl = AgentStatusPausedTtlSec;
+        }
+    }
+    const int boundedTtl = qBound(AgentStatusMinTtlSec, defaultOrEventTtl, AgentStatusMaxTtlSec);
     const int effectiveSec = event.state == AgentState::Done
         ? qMin(boundedTtl, AgentStatusDoneRetentionSec)
         : boundedTtl;
@@ -78,6 +90,14 @@ AgentRegistryUpdateResult AgentSessionRegistry::ingest(const AgentStatusEvent &e
         result.session.source = source;
         result.session.state = AgentState::Idle;
     }
+    else if (!existed && event.eventKind == QStringLiteral("session_start") && event.state == AgentState::Idle)
+    {
+        result.session.sessionKey = key;
+        result.session.source = source;
+        result.session.state = AgentState::Idle;
+        result.arbitration = arbitrate(nowMs);
+        return result;
+    }
     else
     {
         if (!existed)
@@ -86,6 +106,7 @@ AgentRegistryUpdateResult AgentSessionRegistry::ingest(const AgentStatusEvent &e
             created.sessionKey = key;
             created.source = source;
             created.sessionId = id;
+            created.turnStartedAtMs = nowMs;
             it = m_sessions.insert(key, created);
         }
         AgentSessionSnapshot &snapshot = it.value();
@@ -103,6 +124,7 @@ AgentRegistryUpdateResult AgentSessionRegistry::ingest(const AgentStatusEvent &e
         }
         if (!workspace.isEmpty()) snapshot.workspace = workspace;
         if (!event.title.isEmpty()) snapshot.title = AgentStatusCodec::sanitizeActivityText(event.title);
+        if (!event.hostPids.isEmpty()) snapshot.hostPids = event.hostPids;
         const bool toolEvent = event.eventKind == QStringLiteral("tool");
         const bool scopedEvent = toolEvent || event.eventKind == QStringLiteral("turn_end")
             || event.eventKind == QStringLiteral("turn_pause") || event.eventKind == QStringLiteral("attention");
@@ -115,6 +137,24 @@ AgentRegistryUpdateResult AgentSessionRegistry::ingest(const AgentStatusEvent &e
         const QString summary = AgentStatusCodec::sanitizeSummary(event.summary);
         result.debounced = existed && oldState == event.state && snapshot.summary == summary
             && nowMs >= snapshot.updatedAtMs && nowMs - snapshot.updatedAtMs < DebounceWindowMs;
+
+        if (stateEligible)
+        {
+            const bool startingFreshTurn = event.eventKind == QStringLiteral("turn_start")
+                || (event.state == AgentState::Working
+                    && (snapshot.turnStartedAtMs == 0
+                        || snapshot.turnFinishedAtMs > 0
+                        || oldState == AgentState::Done
+                        || oldState == AgentState::Paused
+                        || oldState == AgentState::Idle
+                        || oldState == AgentState::Error));
+            if (startingFreshTurn && (existed || event.eventKind == QStringLiteral("turn_start")))
+            {
+                snapshot.turnStartedAtMs = nowMs;
+                snapshot.turnFinishedAtMs = 0;
+                snapshot.turnToolCount = 0;
+            }
+        }
 
         if (toolEvent && (!event.activity.id.isEmpty() || !event.activity.tool.isEmpty() || !event.activity.summary.isEmpty()))
         {
@@ -131,7 +171,14 @@ AgentRegistryUpdateResult AgentSessionRegistry::ingest(const AgentStatusEvent &e
             activity.updatedAtMs = nowMs;
             auto existing = std::find_if(snapshot.activities.begin(), snapshot.activities.end(),
                 [&activity](const AgentActivity &entry) { return entry.id == activity.id; });
-            if (existing == snapshot.activities.end()) snapshot.activities.append(activity);
+            if (existing == snapshot.activities.end())
+            {
+                snapshot.activities.append(activity);
+                if (stateEligible)
+                {
+                    ++snapshot.turnToolCount;
+                }
+            }
             else
             {
                 // A delayed start cannot downgrade a terminal result or resurrect its conversation.
@@ -148,11 +195,17 @@ AgentRegistryUpdateResult AgentSessionRegistry::ingest(const AgentStatusEvent &e
         }
         if (stateEligible)
         {
-            if (event.eventKind == QStringLiteral("turn_start") || event.eventKind == QStringLiteral("session_start"))
+            if (event.eventKind == QStringLiteral("turn_start")
+                || event.eventKind == QStringLiteral("session_start")
+                || event.eventKind == QStringLiteral("session_end"))
+            {
                 snapshot.interrupted = false;
+                snapshot.awaitingUserReply = false;
+            }
             else if (event.eventKind == QStringLiteral("turn_pause"))
             {
                 snapshot.interrupted = true;
+                snapshot.awaitingUserReply = false;
                 for (AgentActivity &activity : snapshot.activities)
                     if (activity.phase == QStringLiteral("started"))
                     {
@@ -160,16 +213,78 @@ AgentRegistryUpdateResult AgentSessionRegistry::ingest(const AgentStatusEvent &e
                         activity.updatedAtMs = nowMs;
                     }
             }
-            // Tool progress does not clear an outstanding conversation-level request/error.
-            if (!toolEvent || (oldState != AgentState::NeedsInput && oldState != AgentState::Error))
-                snapshot.state = event.eventKind == QStringLiteral("session_end") ? AgentState::Idle : event.state;
+
+            QString effectiveSummary = summary;
+            qint64 retentionMs = retentionMsForEvent(event);
+            if (event.eventKind == QStringLiteral("session_end"))
+            {
+                snapshot.state = AgentState::Idle;
+            }
+            else if (toolEvent && event.state == AgentState::NeedsInput)
+            {
+                snapshot.awaitingUserReply = true;
+                snapshot.state = AgentState::NeedsInput;
+            }
+            else if (event.eventKind == QStringLiteral("turn_end")
+                     && event.state == AgentState::Done
+                     && snapshot.awaitingUserReply)
+            {
+                snapshot.state = AgentState::NeedsInput;
+                if (effectiveSummary.isEmpty() || effectiveSummary == QStringLiteral("Stop"))
+                {
+                    effectiveSummary = snapshot.summary.isEmpty()
+                        ? QStringLiteral("等待你回答问题")
+                        : snapshot.summary;
+                }
+                retentionMs = static_cast<qint64>(AgentStatusNeedsInputTtlSec) * 1000;
+            }
+            else if (!toolEvent)
+            {
+                snapshot.state = event.state;
+                if (event.state != AgentState::NeedsInput)
+                {
+                    snapshot.awaitingUserReply = false;
+                }
+            }
+            else
+            {
+                // 保持中断暂停/错误挂起/待确认不被迟到工具状态意外改写；仅在非暂停批准后工具完成时恢复运行态
+                if (oldState != AgentState::NeedsInput
+                    && oldState != AgentState::Error
+                    && oldState != AgentState::Paused)
+                {
+                    snapshot.state = event.state;
+                }
+                else if (oldState == AgentState::NeedsInput
+                         && !snapshot.interrupted
+                         && event.activity.phase != QStringLiteral("started"))
+                {
+                    snapshot.awaitingUserReply = false;
+                    snapshot.state = event.state;
+                }
+            }
+
             if (!event.turnId.isEmpty()) snapshot.turnId = event.turnId;
-            snapshot.summary = summary;
+            snapshot.summary = effectiveSummary;
             snapshot.updatedAtMs = nowMs;
             snapshot.expiresAtMs = event.eventKind == QStringLiteral("session_end")
-                ? nowMs : nowMs + retentionMsForEvent(event);
+                ? nowMs : nowMs + retentionMs;
             snapshot.retainUntilMs = snapshot.expiresAtMs + AgentRecentRetentionMs;
             snapshot.stale = false;
+            if (snapshot.state == AgentState::Done
+                || snapshot.state == AgentState::Paused
+                || snapshot.state == AgentState::Error
+                || snapshot.state == AgentState::Idle)
+            {
+                if (snapshot.turnStartedAtMs > 0 && snapshot.turnFinishedAtMs == 0)
+                {
+                    snapshot.turnFinishedAtMs = nowMs;
+                }
+            }
+            else
+            {
+                snapshot.turnFinishedAtMs = 0;
+            }
             if (snapshot.state != oldState) snapshot.dismissed = false;
         }
         result.stateChanged = stateEligible && snapshot.state != oldState;
@@ -179,6 +294,79 @@ AgentRegistryUpdateResult AgentSessionRegistry::ingest(const AgentStatusEvent &e
     result.arbitration = arbitrate(nowMs);
     result.overallStateChanged = result.arbitration.overallState != previousOverall;
     return result;
+}
+
+bool AgentSessionRegistry::markSessionPaused(
+    const QString &sessionKey,
+    qint64 nowMs,
+    AgentSessionSnapshot *updatedOut)
+{
+    pruneExpired(nowMs);
+    auto iterator = m_sessions.find(sessionKey);
+    if (iterator == m_sessions.end())
+    {
+        return false;
+    }
+
+    AgentSessionSnapshot &snapshot = iterator.value();
+    snapshot.interrupted = true;
+    snapshot.awaitingUserReply = false;
+    snapshot.state = AgentState::Paused;
+    snapshot.summary = QStringLiteral("已手动标记暂停");
+    snapshot.stale = false;
+    snapshot.dismissed = false;
+    snapshot.updatedAtMs = nowMs;
+    snapshot.expiresAtMs = nowMs + static_cast<qint64>(AgentStatusPausedTtlSec) * 1000;
+    snapshot.retainUntilMs = snapshot.expiresAtMs + AgentRecentRetentionMs;
+    if (snapshot.turnStartedAtMs > 0 && snapshot.turnFinishedAtMs == 0)
+    {
+        snapshot.turnFinishedAtMs = nowMs;
+    }
+    for (AgentActivity &activity : snapshot.activities)
+    {
+        if (activity.phase == QStringLiteral("started"))
+        {
+            activity.phase = QStringLiteral("cancelled");
+            activity.updatedAtMs = nowMs;
+        }
+    }
+    if (updatedOut != nullptr)
+    {
+        *updatedOut = snapshot;
+    }
+    return true;
+}
+
+bool AgentSessionRegistry::markHostExited(const QString &sessionKey, qint64 nowMs)
+{
+    auto iterator = m_sessions.find(sessionKey);
+    if (iterator == m_sessions.end() || iterator->state == AgentState::Idle)
+    {
+        return false;
+    }
+
+    AgentSessionSnapshot &snapshot = iterator.value();
+    snapshot.interrupted = false;
+    snapshot.awaitingUserReply = false;
+    snapshot.state = AgentState::Idle;
+    snapshot.summary = QStringLiteral("客户端已退出");
+    snapshot.stale = false;
+    snapshot.updatedAtMs = nowMs;
+    snapshot.expiresAtMs = nowMs;
+    snapshot.retainUntilMs = nowMs;
+    if (snapshot.turnStartedAtMs > 0 && snapshot.turnFinishedAtMs == 0)
+    {
+        snapshot.turnFinishedAtMs = nowMs;
+    }
+    for (AgentActivity &activity : snapshot.activities)
+    {
+        if (activity.phase == QStringLiteral("started"))
+        {
+            activity.phase = QStringLiteral("cancelled");
+            activity.updatedAtMs = nowMs;
+        }
+    }
+    return true;
 }
 
 bool AgentSessionRegistry::dismissSession(const QString &sessionKey, qint64 nowMs)
@@ -287,4 +475,66 @@ AgentArbitrationResult AgentSessionRegistry::arbitrate(qint64 nowMs) const
 int AgentSessionRegistry::activeSessionCount(qint64 nowMs) const
 {
     return arbitrate(nowMs).activeSessions.size();
+}
+
+bool AgentSessionRegistry::findSession(const QString &sessionKey, AgentSessionSnapshot *sessionOut) const
+{
+    if (sessionOut == nullptr || sessionKey.trimmed().isEmpty())
+    {
+        return false;
+    }
+
+    auto iterator = m_sessions.constFind(sessionKey);
+    if (iterator == m_sessions.constEnd())
+    {
+        return false;
+    }
+
+    *sessionOut = iterator.value();
+    return true;
+}
+
+bool AgentSessionRegistry::findBestSessionForSource(
+    const QString &source,
+    qint64 nowMs,
+    AgentSessionSnapshot *sessionOut) const
+{
+    if (sessionOut == nullptr)
+    {
+        return false;
+    }
+
+    const QString normalizedSource = AgentStatusCodec::normalizeSource(source);
+    bool found = false;
+    int bestScore = -1;
+    AgentSessionSnapshot bestSnapshot;
+
+    for (auto iterator = m_sessions.constBegin(); iterator != m_sessions.constEnd(); ++iterator)
+    {
+        const AgentSessionSnapshot &snapshot = iterator.value();
+        if (snapshot.source != normalizedSource)
+        {
+            continue;
+        }
+
+        const bool stale = snapshot.expiresAtMs <= nowMs
+            && snapshot.state != AgentState::Done
+            && snapshot.state != AgentState::Idle;
+        const bool live = !stale && snapshot.expiresAtMs > nowMs && snapshot.state != AgentState::Idle;
+        const int score = snapshot.dismissed
+            ? 0
+            : (live ? AgentStatusCodec::statePriority(snapshot.state) + 10 : 1);
+        if (!found || score > bestScore || (score == bestScore && snapshot.updatedAtMs > bestSnapshot.updatedAtMs))
+        {
+            found = true;
+            bestScore = score;
+            bestSnapshot = snapshot;
+        }
+    }
+
+    if (found)
+    {
+        *sessionOut = bestSnapshot;
+    }
+    return found;
 }

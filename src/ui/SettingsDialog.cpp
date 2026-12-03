@@ -7,6 +7,7 @@
 #include "../character/CharacterPackageRepository.h"
 #include "../config/SecretStore.h"
 #include "../reminder/ReminderSoundRepository.h"
+#include "../system/DesktopShortcutController.h"
 #include "../web/WebCapabilityDetector.h"
 #include "../web/WebChatManager.h"
 #include "../weather/WeatherManager.h"
@@ -27,6 +28,9 @@
 #include <QFormLayout>
 #include <QFrame>
 #include <QHBoxLayout>
+#include <QInputDialog>
+#include <QKeySequence>
+#include <QKeySequenceEdit>
 #include <QLabel>
 #include <QLineEdit>
 #include <QList>
@@ -77,6 +81,83 @@ QString normalizedProviderName(const QString &provider)
     }
 
     return normalized.isEmpty() ? QStringLiteral("custom") : normalized;
+}
+
+QString providerDisplayName(const QString &provider)
+{
+    const QString normalized = normalizedProviderName(provider);
+    if (normalized == QStringLiteral("openai"))
+    {
+        return QStringLiteral("OpenAI");
+    }
+    if (normalized == QStringLiteral("google"))
+    {
+        return QStringLiteral("Google");
+    }
+    if (normalized == QStringLiteral("deepseek"))
+    {
+        return QStringLiteral("DeepSeek");
+    }
+    if (normalized == QStringLiteral("custom"))
+    {
+        return QStringLiteral("Custom");
+    }
+
+    return provider.trimmed().isEmpty() ? QStringLiteral("Custom") : provider.trimmed();
+}
+
+void initializeProviderWebModes(WebConfig &webConfig, const AIConfigStore &store)
+{
+    QStringList providers = {
+        QStringLiteral("openai"),
+        QStringLiteral("google"),
+        QStringLiteral("deepseek"),
+        QStringLiteral("custom"),
+    };
+    for (auto it = store.providers.constBegin(); it != store.providers.constEnd(); ++it)
+    {
+        const QString normalized = normalizedProviderName(it.key());
+        if (!providers.contains(normalized))
+        {
+            providers.append(normalized);
+        }
+    }
+
+    const QString legacyGlobalMode = WebCapabilityDetector::normalizedProviderMode(webConfig.providerMode);
+    for (const QString &provider : providers)
+    {
+        const auto existingIt = webConfig.providerModes.constFind(provider);
+        if (existingIt != webConfig.providerModes.constEnd())
+        {
+            webConfig.setModeForProvider(provider, WebCapabilityDetector::normalizedProviderMode(existingIt.value()));
+            continue;
+        }
+
+        QString modeForGroup = QStringLiteral("auto");
+        if (legacyGlobalMode != QStringLiteral("auto"))
+        {
+            AIConfig aiConfig = store.providers.value(provider, defaultAIConfigForProvider(provider));
+            aiConfig.provider = provider;
+
+            WebConfig autoProbe = webConfig;
+            autoProbe.enabled = true;
+            autoProbe.providerMode = QStringLiteral("auto");
+            autoProbe.providerModes.clear();
+
+            WebConfig manualProbe = webConfig;
+            manualProbe.enabled = true;
+            manualProbe.providerMode = legacyGlobalMode;
+            manualProbe.providerModes.clear();
+
+            const WebCapability autoCap = WebCapabilityDetector::detect(aiConfig, autoProbe);
+            const WebCapability manualCap = WebCapabilityDetector::detect(aiConfig, manualProbe);
+            if (!autoCap.supported && manualCap.supported)
+            {
+                modeForGroup = legacyGlobalMode;
+            }
+        }
+        webConfig.setModeForProvider(provider, modeForGroup);
+    }
 }
 
 QString userVisibleErrorMessage(const ChatResponse &response)
@@ -250,10 +331,10 @@ QString weatherLocationTestDisplayText(const LocationTestResult &result)
     return text;
 }
 
-QString webCapabilityDisplayText(const WebCapability &capability)
+QString webCapabilityDisplayText(const QString &provider, const WebCapability &capability)
 {
     const QString state = capability.supported ? QStringLiteral("可用") : QStringLiteral("不可用");
-    return QStringLiteral("当前联网能力：%1。%2").arg(state, capability.userMessage);
+    return QStringLiteral("当前服务商 [%1] 联网能力：%2。%3").arg(providerDisplayName(provider), state, capability.userMessage);
 }
 
 QString chatRoleDisplayText(const QString &role)
@@ -527,7 +608,7 @@ public:
         const int categoryIndex = m_categoryComboBox->findData(longTermMemoryCategoryToString(initialCategory));
         m_categoryComboBox->setCurrentIndex(categoryIndex >= 0 ? categoryIndex : 3);
 
-        m_contentEdit->setPlaceholderText(QStringLiteral("例如：我偏好简洁直接的回答风格 / 目前正在开发 QtDesktopPet 项目"));
+        m_contentEdit->setPlaceholderText(QStringLiteral("例如：我偏好简洁直接的回答风格 / 目前正在开发 StellarPet 项目"));
         if (existingItem != nullptr)
         {
             m_contentEdit->setPlainText(existingItem->content);
@@ -696,7 +777,7 @@ void applyAgentHookStatusToRow(
         canUninstall = true;
         break;
     case AgentHookInstallState::ConfigInvalid:
-        badgeText = QStringLiteral("JSON损坏");
+        badgeText = QStringLiteral("配置格式异常");
         badgeColor = QStringLiteral("#b42318");
         break;
     }
@@ -732,7 +813,9 @@ QString locateAgentTemplatesDirectory()
 
 bool sameAppConfigForSettings(const AppConfig &left, const AppConfig &right)
 {
-    return qRound(left.scale * 100.0) == qRound(right.scale * 100.0)
+    return left.hasChatInputPosition == right.hasChatInputPosition
+        && (!left.hasChatInputPosition || left.chatInputPosition == right.chatInputPosition)
+        && qRound(left.scale * 100.0) == qRound(right.scale * 100.0)
         && left.launchAtStartup == right.launchAtStartup
         && left.performanceMode == right.performanceMode
         && left.pauseWhenHidden == right.pauseWhenHidden
@@ -761,8 +844,14 @@ bool sameAppConfigForSettings(const AppConfig &left, const AppConfig &right)
         && left.sedentaryReminderMinutes == right.sedentaryReminderMinutes
         && left.enableAgentBridge == right.enableAgentBridge
         && left.showAgentStatusBar == right.showAgentStatusBar
+        && left.pinAgentStatusBar == right.pinAgentStatusBar
         && left.agentBubbleNotifyLevel == right.agentBubbleNotifyLevel
-        && left.agentAlertSoundEnabled == right.agentAlertSoundEnabled;
+        && left.agentAlertSoundEnabled == right.agentAlertSoundEnabled
+        && left.enableGlobalShortcuts == right.enableGlobalShortcuts
+        && left.toggleChatShortcut == right.toggleChatShortcut
+        && left.captureScreenShortcut == right.captureScreenShortcut
+        && left.visionProviderMode == right.visionProviderMode
+        && left.visionModelOverride == right.visionModelOverride;
 }
 
 bool sameWeatherConfigForSettings(const WeatherConfig &left, const WeatherConfig &right)
@@ -780,6 +869,7 @@ bool sameWebConfigForSettings(const WebConfig &left, const WebConfig &right)
         && left.rememberLastToggle == right.rememberLastToggle
         && left.defaultToggleOn == right.defaultToggleOn
         && left.providerMode == right.providerMode
+        && left.providerModes == right.providerModes
         && left.timeoutMs == right.timeoutMs
         && left.showCitations == right.showCitations;
 }
@@ -831,7 +921,7 @@ SettingsDialog::SettingsDialog(
     , m_saveConversationHistoryCheckBox(new QCheckBox(QStringLiteral("保存聊天记录到本地"), this))
     , m_saveAllConversationHistoryCheckBox(new QCheckBox(QStringLiteral("全量保存本地记录（不限制条数）"), this))
     , m_savedHistoryMessageLimitSpinBox(new QSpinBox(this))
-    , m_enableHistoryRecallCheckBox(new QCheckBox(QStringLiteral("启用长期记忆回顾（按需检索早期本地对话）"), this))
+    , m_enableHistoryRecallCheckBox(new QCheckBox(QStringLiteral("启用早期对话按需检索（提问时从本地历史存档中召回相关旧对话）"), this))
     , m_clearConversationHistoryButton(new QPushButton(QStringLiteral("清空聊天记录"), this))
     , m_historySearchEdit(new QLineEdit(this))
     , m_historyProviderFilterComboBox(new QComboBox(this))
@@ -858,6 +948,7 @@ SettingsDialog::SettingsDialog(
     , m_webEnabledCheckBox(new QCheckBox(QStringLiteral("启用联网模式"), this))
     , m_webRememberToggleCheckBox(new QCheckBox(QStringLiteral("记住输入框联网开关状态"), this))
     , m_webDefaultOnCheckBox(new QCheckBox(QStringLiteral("默认打开输入框联网开关"), this))
+    , m_webProviderModeRowLabel(new QLabel(QStringLiteral("Provider 模式"), this))
     , m_webProviderModeComboBox(new QComboBox(this))
     , m_webTimeoutSpinBox(new QSpinBox(this))
     , m_webShowCitationsCheckBox(new QCheckBox(QStringLiteral("显示来源引用"), this))
@@ -880,10 +971,23 @@ SettingsDialog::SettingsDialog(
     , m_enableStartupGreetingCheckBox(new QCheckBox(QStringLiteral("启动时按当前时段问候一次"), this))
     , m_enableProactiveCareCheckBox(new QCheckBox(QStringLiteral("启用轻量久坐与深夜休息关怀（忙碌或隐藏时自动避让）"), this))
     , m_sedentaryReminderMinutesSpinBox(new QSpinBox(this))
-    , m_enableAgentBridgeCheckBox(new QCheckBox(QStringLiteral("启用外部编程 Agent 本地状态联动（只读副屏，监听 QtDesktopPet.AgentStatus.v1）"), this))
+    , m_enableAgentBridgeCheckBox(new QCheckBox(QStringLiteral("启用外部编程 Agent 本地状态联动（只读副屏，监听 StellarPet.AgentStatus.v1）"), this))
     , m_showAgentStatusBarCheckBox(new QCheckBox(QStringLiteral("在桌宠旁显示并行微型状态胶囊条"), this))
+    , m_pinAgentStatusBarCheckBox(new QCheckBox(QStringLiteral("常驻显示已接入的 Agent 胶囊（空闲时也可双击唤起客户端）"), this))
     , m_agentBubbleNotifyLevelComboBox(new QComboBox(this))
     , m_agentAlertSoundEnabledCheckBox(new QCheckBox(QStringLiteral("待确认或异常时播放提示音（默认关闭，不发重复托盘通知）"), this))
+    , m_enableGlobalShortcutsCheckBox(new QCheckBox(QStringLiteral("启用全局快捷键（Windows 桌面全局呼出与识屏）"), this))
+    , m_toggleChatShortcutEdit(new QKeySequenceEdit(this))
+    , m_clearToggleChatShortcutButton(new QPushButton(QStringLiteral("清空"), this))
+    , m_resetToggleChatShortcutButton(new QPushButton(QStringLiteral("默认 Alt+Q"), this))
+    , m_captureScreenShortcutEdit(new QKeySequenceEdit(this))
+    , m_clearCaptureShortcutButton(new QPushButton(QStringLiteral("清空"), this))
+    , m_resetCaptureShortcutButton(new QPushButton(QStringLiteral("默认 Alt+S"), this))
+    , m_shortcutStatusHintLabel(new QLabel(this))
+    , m_visionProviderModeComboBox(new QComboBox(this))
+    , m_visionModelOverrideEdit(new QLineEdit(this))
+    , m_resetChatInputPositionButton(new QPushButton(QStringLiteral("重置默认位置"), this))
+    , m_chatInputPositionStatusLabel(new QLabel(this))
     , m_codexHookNameLabel(new QLabel(QStringLiteral("Codex"), this))
     , m_codexHookStatusLabel(new QLabel(this))
     , m_codexHookInstallButton(new QPushButton(QStringLiteral("一键接入"), this))
@@ -891,6 +995,10 @@ SettingsDialog::SettingsDialog(
     , m_antigravityHookStatusLabel(new QLabel(this))
     , m_antigravityHookInstallButton(new QPushButton(QStringLiteral("一键接入"), this))
     , m_antigravityHookUninstallButton(new QPushButton(QStringLiteral("解除接入"), this))
+    , m_dshHookNameLabel(new QLabel(QStringLiteral("DSH"), this))
+    , m_dshHookStatusLabel(new QLabel(this))
+    , m_dshHookInstallButton(new QPushButton(QStringLiteral("一键接入"), this))
+    , m_dshHookUninstallButton(new QPushButton(QStringLiteral("解除接入"), this))
     , m_openDshTemplatesButton(new QPushButton(QStringLiteral("打开模板目录"), this))
     , m_refreshAgentHookButton(new QPushButton(QStringLiteral("刷新状态"), this))
     , m_testAgentBridgeButton(new QPushButton(QStringLiteral("测试联动"), this))
@@ -931,6 +1039,8 @@ SettingsDialog::SettingsDialog(
     setMinimumSize(640, 420);
     resize(760, 520);
 
+    initializeProviderWebModes(m_webConfig, m_configStore);
+
     const QList<QPair<QString, QString>> providers = {
         {QStringLiteral("openai"), QStringLiteral("OpenAI")},
         {QStringLiteral("google"), QStringLiteral("Google")},
@@ -954,12 +1064,14 @@ SettingsDialog::SettingsDialog(
 
     m_timeoutSpinBox->setRange(1000, 300000);
     m_timeoutSpinBox->setSingleStep(1000);
+    m_timeoutSpinBox->setSuffix(QStringLiteral(" ms"));
 
     m_temperatureSpinBox->setRange(0.0, 2.0);
     m_temperatureSpinBox->setSingleStep(0.1);
     m_temperatureSpinBox->setDecimals(2);
 
     m_maxTokensSpinBox->setRange(1, 200000);
+    m_maxTokensSpinBox->setToolTip(QStringLiteral("单次回复最大输出 Token 数（包含推理模型的内部思考长度，默认 8192）。"));
 
     m_scaleSpinBox->setRange(50, 200);
     m_scaleSpinBox->setSingleStep(10);
@@ -983,6 +1095,7 @@ SettingsDialog::SettingsDialog(
 
     m_enableAgentBridgeCheckBox->setChecked(m_appConfig.enableAgentBridge);
     m_showAgentStatusBarCheckBox->setChecked(m_appConfig.showAgentStatusBar);
+    m_pinAgentStatusBarCheckBox->setChecked(m_appConfig.pinAgentStatusBar);
     m_agentBubbleNotifyLevelComboBox->addItem(QStringLiteral("仅待确认与异常（推荐）"), QStringLiteral("attention"));
     m_agentBubbleNotifyLevelComboBox->addItem(QStringLiteral("全部状态跃迁（含开始与完成）"), QStringLiteral("all"));
     m_agentBubbleNotifyLevelComboBox->addItem(QStringLiteral("静默（仅胶囊与动画）"), QStringLiteral("silent"));
@@ -990,8 +1103,35 @@ SettingsDialog::SettingsDialog(
     m_agentBubbleNotifyLevelComboBox->setCurrentIndex(notifyLevelIndex >= 0 ? notifyLevelIndex : 0);
     m_agentAlertSoundEnabledCheckBox->setChecked(m_appConfig.agentAlertSoundEnabled);
     m_showAgentStatusBarCheckBox->setEnabled(m_appConfig.enableAgentBridge);
+    m_pinAgentStatusBarCheckBox->setEnabled(m_appConfig.enableAgentBridge && m_appConfig.showAgentStatusBar);
     m_agentBubbleNotifyLevelComboBox->setEnabled(m_appConfig.enableAgentBridge);
     m_agentAlertSoundEnabledCheckBox->setEnabled(m_appConfig.enableAgentBridge);
+
+    m_enableGlobalShortcutsCheckBox->setChecked(m_appConfig.enableGlobalShortcuts);
+    m_toggleChatShortcutEdit->setKeySequence(
+        QKeySequence::fromString(m_appConfig.toggleChatShortcut, QKeySequence::PortableText));
+    m_captureScreenShortcutEdit->setKeySequence(
+        QKeySequence::fromString(m_appConfig.captureScreenShortcut, QKeySequence::PortableText));
+    m_shortcutStatusHintLabel->setObjectName(QStringLiteral("HintLabel"));
+    m_shortcutStatusHintLabel->setWordWrap(true);
+
+    m_visionProviderModeComboBox->addItem(QStringLiteral("跟随当前主 AI 配置（默认，需当前模型支持多模态）"), QStringLiteral("follow"));
+    m_visionProviderModeComboBox->addItem(QStringLiteral("使用已配置的 OpenAI 分组"), QStringLiteral("openai"));
+    m_visionProviderModeComboBox->addItem(QStringLiteral("使用已配置的 Google 分组"), QStringLiteral("google"));
+    m_visionProviderModeComboBox->addItem(QStringLiteral("使用已配置的 DeepSeek 分组"), QStringLiteral("deepseek"));
+    m_visionProviderModeComboBox->addItem(QStringLiteral("使用已配置的 Custom 分组"), QStringLiteral("custom"));
+    const int visionProviderIdx = m_visionProviderModeComboBox->findData(
+        m_appConfig.visionProviderMode.trimmed().toLower());
+    m_visionProviderModeComboBox->setCurrentIndex(visionProviderIdx >= 0 ? visionProviderIdx : 0);
+    m_visionModelOverrideEdit->setText(m_appConfig.visionModelOverride.trimmed());
+    m_visionModelOverrideEdit->setPlaceholderText(
+        QStringLiteral("可选：留空则直接使用所选服务商在 AI 配置页已填的多模态模型"));
+    m_chatInputPositionStatusLabel->setObjectName(QStringLiteral("HintLabel"));
+    m_chatInputPositionStatusLabel->setWordWrap(true);
+    m_resetChatInputPositionButton->setEnabled(m_appConfig.hasChatInputPosition);
+    m_chatInputPositionStatusLabel->setText(m_appConfig.hasChatInputPosition
+        ? QStringLiteral("已记忆上次呼出/拖拽位置（点击左侧按钮可恢复默认位置）")
+        : QStringLiteral("当前使用屏幕居中偏下默认位置（拖拽输入框后自动记忆位置）"));
 
     m_requestContextMessageLimitSpinBox->setRange(0, 500);
     m_requestContextMessageLimitSpinBox->setValue(qBound(0, m_appConfig.requestContextMessageLimit, 500));
@@ -1034,6 +1174,11 @@ SettingsDialog::SettingsDialog(
 
     auto *aiTitleLabel = new QLabel(QStringLiteral("AI 配置"), this);
     aiTitleLabel->setObjectName(QStringLiteral("PageTitle"));
+    auto *aiHintLabel = new QLabel(
+        QStringLiteral("各服务商分组的配置与密钥相互独立保存；点击底部 OK / Save 时，当前选中的「服务商」即作为桌宠日常对话的主服务商。使用带思考/推理能力的模型时，建议 Max Tokens 保持 8192 或以上。"),
+        this);
+    aiHintLabel->setObjectName(QStringLiteral("HintLabel"));
+    aiHintLabel->setWordWrap(true);
 
     auto *aiFormLayout = new QFormLayout();
     aiFormLayout->setFieldGrowthPolicy(QFormLayout::ExpandingFieldsGrow);
@@ -1068,6 +1213,7 @@ SettingsDialog::SettingsDialog(
     aiPageLayout->setContentsMargins(20, 18, 20, 18);
     aiPageLayout->setSpacing(12);
     aiPageLayout->addWidget(aiTitleLabel);
+    aiPageLayout->addWidget(aiHintLabel);
     aiPageLayout->addLayout(aiFormLayout);
     aiPageLayout->addWidget(storageHintLabel);
     aiPageLayout->addLayout(aiActionLayout);
@@ -1101,7 +1247,7 @@ SettingsDialog::SettingsDialog(
     auto *agentBridgeTitleLabel = new QLabel(QStringLiteral("外部编程 Agent 状态联动"), this);
     agentBridgeTitleLabel->setStyleSheet(QStringLiteral("font-weight: 600;"));
     auto *agentBridgeHintLabel = new QLabel(
-        QStringLiteral("仅接收 Codex / Antigravity / DSH 等通过 QtDesktopPetBridge 上报的只读状态摘要，不发送系统托盘通知，也不向外部 Agent 下发任务或审批权限。"),
+        QStringLiteral("仅接收 Codex / Antigravity / DSH 等通过 StellarPetBridge 上报的只读状态摘要，不发送系统托盘通知，也不向外部 Agent 下发任务或审批权限。"),
         this);
     agentBridgeHintLabel->setObjectName(QStringLiteral("HintLabel"));
     agentBridgeHintLabel->setWordWrap(true);
@@ -1113,6 +1259,7 @@ SettingsDialog::SettingsDialog(
     agentBridgeFormLayout->setVerticalSpacing(10);
     agentBridgeFormLayout->addRow(QString(), m_enableAgentBridgeCheckBox);
     agentBridgeFormLayout->addRow(QString(), m_showAgentStatusBarCheckBox);
+    agentBridgeFormLayout->addRow(QString(), m_pinAgentStatusBarCheckBox);
     agentBridgeFormLayout->addRow(QStringLiteral("气泡播报策略"), m_agentBubbleNotifyLevelComboBox);
     agentBridgeFormLayout->addRow(QString(), m_agentAlertSoundEnabledCheckBox);
 
@@ -1143,12 +1290,11 @@ SettingsDialog::SettingsDialog(
 
     auto *dshRowLayout = new QHBoxLayout();
     dshRowLayout->setSpacing(8);
-    auto *dshNameLabel = new QLabel(QStringLiteral("DeepSeek Harness (DSH)"), agentHookCard);
-    auto *dshBadgeLabel = new QLabel(QStringLiteral("参考模板手动接入"), agentHookCard);
-    dshBadgeLabel->setStyleSheet(QStringLiteral("color: #667085;"));
-    dshRowLayout->addWidget(dshNameLabel, 1);
-    dshRowLayout->addWidget(dshBadgeLabel);
-    dshRowLayout->addWidget(m_openDshTemplatesButton);
+    m_dshHookNameLabel->setWordWrap(true);
+    dshRowLayout->addWidget(m_dshHookNameLabel, 1);
+    dshRowLayout->addWidget(m_dshHookStatusLabel);
+    dshRowLayout->addWidget(m_dshHookInstallButton);
+    dshRowLayout->addWidget(m_dshHookUninstallButton);
 
     m_agentHookActionStatusLabel->setObjectName(QStringLiteral("TestStatusLabel"));
     m_agentHookActionStatusLabel->setWordWrap(true);
@@ -1156,6 +1302,7 @@ SettingsDialog::SettingsDialog(
     agentHookActionLayout->setSpacing(8);
     agentHookActionLayout->addWidget(m_refreshAgentHookButton);
     agentHookActionLayout->addWidget(m_testAgentBridgeButton);
+    agentHookActionLayout->addWidget(m_openDshTemplatesButton);
     agentHookActionLayout->addWidget(m_agentHookActionStatusLabel, 1);
 
     agentHookCardLayout->addWidget(agentHookCardTitle);
@@ -1164,11 +1311,57 @@ SettingsDialog::SettingsDialog(
     agentHookCardLayout->addLayout(dshRowLayout);
     agentHookCardLayout->addLayout(agentHookActionLayout);
 
+    auto *visionDivider = new QFrame(this);
+    visionDivider->setFrameShape(QFrame::HLine);
+    visionDivider->setFrameShadow(QFrame::Sunken);
+
+    auto *visionTitleLabel = new QLabel(QStringLiteral("全局呼出与桌面识屏"), this);
+    visionTitleLabel->setStyleSheet(QStringLiteral("font-weight: 600;"));
+    auto *visionHintLabel = new QLabel(
+        QStringLiteral("支持全局快捷键呼出输入框、框选识屏、粘贴剪贴板图片或直接拖图到桌宠身上提问。默认跟随当前主 AI 配置；若主聊天模型不支持识图，可在下方选用已在「AI 配置」中配好密钥的服务商及其多模态（视觉）模型。"),
+        this);
+    visionHintLabel->setObjectName(QStringLiteral("HintLabel"));
+    visionHintLabel->setWordWrap(true);
+
+    auto *toggleShortcutRowLayout = new QHBoxLayout();
+    toggleShortcutRowLayout->setSpacing(6);
+    toggleShortcutRowLayout->addWidget(m_toggleChatShortcutEdit, 1);
+    toggleShortcutRowLayout->addWidget(m_clearToggleChatShortcutButton);
+    toggleShortcutRowLayout->addWidget(m_resetToggleChatShortcutButton);
+
+    auto *captureShortcutRowLayout = new QHBoxLayout();
+    captureShortcutRowLayout->setSpacing(6);
+    captureShortcutRowLayout->addWidget(m_captureScreenShortcutEdit, 1);
+    captureShortcutRowLayout->addWidget(m_clearCaptureShortcutButton);
+    captureShortcutRowLayout->addWidget(m_resetCaptureShortcutButton);
+
+    auto *chatInputPositionRowLayout = new QHBoxLayout();
+    chatInputPositionRowLayout->setSpacing(8);
+    chatInputPositionRowLayout->addWidget(m_resetChatInputPositionButton);
+    chatInputPositionRowLayout->addWidget(m_chatInputPositionStatusLabel, 1);
+
+    auto *visionFormLayout = new QFormLayout();
+    visionFormLayout->setFieldGrowthPolicy(QFormLayout::ExpandingFieldsGrow);
+    visionFormLayout->setLabelAlignment(Qt::AlignRight);
+    visionFormLayout->setHorizontalSpacing(18);
+    visionFormLayout->setVerticalSpacing(10);
+    visionFormLayout->addRow(QString(), m_enableGlobalShortcutsCheckBox);
+    visionFormLayout->addRow(QStringLiteral("呼出/收起对话"), toggleShortcutRowLayout);
+    visionFormLayout->addRow(QStringLiteral("区域框选识屏"), captureShortcutRowLayout);
+    visionFormLayout->addRow(QString(), m_shortcutStatusHintLabel);
+    visionFormLayout->addRow(QStringLiteral("识屏服务商"), m_visionProviderModeComboBox);
+    visionFormLayout->addRow(QStringLiteral("识屏模型覆盖"), m_visionModelOverrideEdit);
+    visionFormLayout->addRow(QStringLiteral("输入框位置"), chatInputPositionRowLayout);
+
     auto *appPageLayout = new QVBoxLayout();
     appPageLayout->setContentsMargins(20, 18, 20, 18);
     appPageLayout->setSpacing(12);
     appPageLayout->addWidget(appTitleLabel);
     appPageLayout->addLayout(appFormLayout);
+    appPageLayout->addWidget(visionDivider);
+    appPageLayout->addWidget(visionTitleLabel);
+    appPageLayout->addWidget(visionHintLabel);
+    appPageLayout->addLayout(visionFormLayout);
     appPageLayout->addWidget(agentBridgeDivider);
     appPageLayout->addWidget(agentBridgeTitleLabel);
     appPageLayout->addWidget(agentBridgeHintLabel);
@@ -1182,7 +1375,7 @@ SettingsDialog::SettingsDialog(
     auto *chatTitleLabel = new QLabel(QStringLiteral("聊天记录"), this);
     chatTitleLabel->setObjectName(QStringLiteral("PageTitle"));
     auto *chatHintLabel = new QLabel(
-        QStringLiteral("内存历史上限仅控制窗口内保留的热记录数量，确保面板流畅；开启本地全量保存与长期记忆回顾后，提问时会自动从本地存档按需检索早期对话。"),
+        QStringLiteral("内存历史上限仅控制窗口内保留的热记录数量，确保面板流畅；开启本地保存与早期对话按需检索后，提问时会自动从本地存档召回相关上下文。识屏/上传的图片仅在内存中保留最近 5 轮（最多 4 张）供连续追问，不会写入本地聊天记录文件。"),
         this);
     chatHintLabel->setObjectName(QStringLiteral("HintLabel"));
     chatHintLabel->setWordWrap(true);
@@ -1283,7 +1476,7 @@ SettingsDialog::SettingsDialog(
     auto *memoryTitleLabel = new QLabel(QStringLiteral("长期记忆"), this);
     memoryTitleLabel->setObjectName(QStringLiteral("PageTitle"));
     auto *memoryHintLabel = new QLabel(
-        QStringLiteral("长期记忆会在每轮对话中自动附带，适合存放你的偏好习惯、个人画像与长期项目背景（最多 %1 条，每条最多 %2 字）。严禁写入 API Key、Token 或密码；也可以直接在聊天框说“记住我喜欢…”或“忘掉关于…的记忆”。")
+        QStringLiteral("长期记忆会在每轮对话中自动附带，适合存放你的偏好习惯、个人画像与长期项目背景（最多 %1 条，每条最多 %2 字）。严禁写入 API Key、Token 或密码；也可以直接在聊天框说“记住我喜欢…”、“把我们刚刚讨论的…记下来”或“忘掉关于…的记忆”。")
             .arg(LongTermMemoryStore::DefaultMaxItems)
             .arg(LongTermMemoryStore::MaxContentChars),
         this);
@@ -1381,14 +1574,12 @@ SettingsDialog::SettingsDialog(
     m_webEnabledCheckBox->setChecked(m_webConfig.enabled);
     m_webRememberToggleCheckBox->setChecked(m_webConfig.rememberLastToggle);
     m_webDefaultOnCheckBox->setChecked(m_webConfig.defaultToggleOn);
-    m_webProviderModeComboBox->addItem(QStringLiteral("自动（官方自动识别）"), QStringLiteral("auto"));
+    m_webProviderModeComboBox->addItem(QStringLiteral("自动（官方及主流兼容接口自动识别）"), QStringLiteral("auto"));
     m_webProviderModeComboBox->addItem(QStringLiteral("OpenAI Responses（/v1/responses + web_search）"), QStringLiteral("openai-responses"));
     m_webProviderModeComboBox->addItem(QStringLiteral("OpenAI Chat 兼容（/chat/completions + web_search_options）"), QStringLiteral("openai-chat-search"));
     m_webProviderModeComboBox->addItem(QStringLiteral("Gemini 原生联网（google_search）"), QStringLiteral("gemini-grounding"));
     m_webProviderModeComboBox->addItem(QStringLiteral("DeepSeek 原生联网（deepseek_web_search）"), QStringLiteral("deepseek-web-tools"));
-    const QString normalizedMode = WebCapabilityDetector::normalizedProviderMode(m_webConfig.providerMode);
-    const int webProviderModeIndex = m_webProviderModeComboBox->findData(normalizedMode);
-    m_webProviderModeComboBox->setCurrentIndex(webProviderModeIndex >= 0 ? webProviderModeIndex : 0);
+    syncWebModeControlsForProvider(m_currentProvider);
     m_webTimeoutSpinBox->setRange(3000, 120000);
     m_webTimeoutSpinBox->setSingleStep(1000);
     m_webTimeoutSpinBox->setSuffix(QStringLiteral(" ms"));
@@ -1397,10 +1588,10 @@ SettingsDialog::SettingsDialog(
 
     auto *webTitleLabel = new QLabel(QStringLiteral("联网模式"), this);
     webTitleLabel->setObjectName(QStringLiteral("PageTitle"));
-    auto *webHintLabel = new QLabel(QStringLiteral("普通用户只需要在输入框打开“联网”开关。自动模式支持 OpenAI 官方、DeepSeek 官方原生联网及 Gemini 原生协议；使用 OpenAI / DeepSeek 中转站或 Custom 自定义供应商时，请在下方“Provider 模式”手动选择对应协议并先点击测试。"), this);
+    auto *webHintLabel = new QLabel(QStringLiteral("日常使用只需在聊天输入框勾选“联网”开关。每个 AI 服务商分组各自独立保存“Provider 模式”，切换服务商或跨服务商识屏时会自动切换对应联网配置。"), this);
     webHintLabel->setObjectName(QStringLiteral("HintLabel"));
     webHintLabel->setWordWrap(true);
-    auto *webGlobalHintLabel = new QLabel(QStringLiteral("说明：“Provider 模式”为全局设置。为中转站手动指定协议后，若后续切换到其他服务商（例如切回 Google 或其他接口协议），请改回“自动”或切换为匹配协议，否则会提示协议不匹配。“测试联网模式”会发送实效性测试问题，同时校验接口连通性与服务端是否真正触发联网（用于识别中转站静默忽略搜索参数的“假联网”）。"), this);
+    auto *webGlobalHintLabel = new QLabel(QStringLiteral("说明：官方接口（OpenAI / DeepSeek / Google）及阿里百炼兼容地址保持“自动”即可直接使用原生联网；使用第三方中转站时，请为对应分组手动选择协议，并点击下方“测试联网模式”校验是否真正触发服务端搜索（识别静默忽略搜索参数的“假联网”）。"), this);
     webGlobalHintLabel->setObjectName(QStringLiteral("HintLabel"));
     webGlobalHintLabel->setWordWrap(true);
 
@@ -1413,7 +1604,7 @@ SettingsDialog::SettingsDialog(
     webFormLayout->addRow(QString(), m_webEnabledCheckBox);
     webFormLayout->addRow(QString(), m_webRememberToggleCheckBox);
     webFormLayout->addRow(QString(), m_webDefaultOnCheckBox);
-    webFormLayout->addRow(QStringLiteral("Provider 模式"), m_webProviderModeComboBox);
+    webFormLayout->addRow(m_webProviderModeRowLabel, m_webProviderModeComboBox);
     webFormLayout->addRow(QStringLiteral("超时"), m_webTimeoutSpinBox);
     webFormLayout->addRow(QString(), m_webShowCitationsCheckBox);
 
@@ -1544,7 +1735,7 @@ SettingsDialog::SettingsDialog(
     m_characterPersonaSourceLabel->setWordWrap(true);
 
     auto *characterPersonaRuleHintLabel = new QLabel(
-        QStringLiteral("人设仅用于定制当前角色的身份、说话语气与口头禅；程序固定的气泡排版、提醒/天气/联网/长期记忆说明与能力安全边界会自动拼接在人设之后生效。"),
+        QStringLiteral("人设仅用于定制当前角色的身份、说话语气与口头禅；程序固定的气泡排版、提醒/天气/联网/识屏/长期记忆说明与能力安全边界会自动拼接在人设之后生效。"),
         this);
     characterPersonaRuleHintLabel->setObjectName(QStringLiteral("HintLabel"));
     characterPersonaRuleHintLabel->setWordWrap(true);
@@ -1683,11 +1874,11 @@ SettingsDialog::SettingsDialog(
         "QLabel#TestStatusLabel[status=\"error\"] { color: #b42318; }"
         "QLabel#TestStatusLabel[status=\"success\"] { color: #067647; }"
         "QLabel#TestStatusLabel[status=\"info\"] { color: #175cd3; }"
-        "QLineEdit, QComboBox, QSpinBox, QDoubleSpinBox {"
+        "QLineEdit, QKeySequenceEdit, QComboBox, QSpinBox, QDoubleSpinBox {"
         "  min-height: 30px; border: 1px solid #d0d5dd; border-radius: 6px;"
         "  padding: 4px 8px; background: #ffffff;"
         "}"
-        "QLineEdit:focus, QComboBox:focus, QSpinBox:focus, QDoubleSpinBox:focus {"
+        "QLineEdit:focus, QKeySequenceEdit:focus, QComboBox:focus, QSpinBox:focus, QDoubleSpinBox:focus {"
         "  border: 1px solid #2e90fa;"
         "}"
         "QPlainTextEdit {"
@@ -1863,6 +2054,7 @@ SettingsDialog::SettingsDialog(
         refreshWebCapabilityStatus();
     });
     connect(m_webProviderModeComboBox, &QComboBox::currentIndexChanged, this, [this]() {
+        cacheCurrentProviderWebMode();
         refreshWebCapabilityStatus();
     });
     connect(m_testWebButton, &QPushButton::clicked, this, [this]() {
@@ -1897,8 +2089,61 @@ SettingsDialog::SettingsDialog(
     });
     connect(m_enableAgentBridgeCheckBox, &QCheckBox::toggled, this, [this](bool checked) {
         m_showAgentStatusBarCheckBox->setEnabled(checked);
+        m_pinAgentStatusBarCheckBox->setEnabled(checked && m_showAgentStatusBarCheckBox->isChecked());
         m_agentBubbleNotifyLevelComboBox->setEnabled(checked);
         m_agentAlertSoundEnabledCheckBox->setEnabled(checked);
+    });
+    connect(m_showAgentStatusBarCheckBox, &QCheckBox::toggled, this, [this](bool checked) {
+        m_pinAgentStatusBarCheckBox->setEnabled(m_enableAgentBridgeCheckBox->isChecked() && checked);
+    });
+    connect(m_enableGlobalShortcutsCheckBox, &QCheckBox::toggled, this, [this]() {
+        updateShortcutAndVisionUiState();
+    });
+    const auto clampToSingleShortcut = [](QKeySequenceEdit *edit) {
+        if (edit == nullptr)
+        {
+            return;
+        }
+        const QKeySequence seq = edit->keySequence();
+        if (seq.count() > 1)
+        {
+            const QSignalBlocker blocker(edit);
+            edit->setKeySequence(QKeySequence(seq[0]));
+        }
+    };
+    connect(m_toggleChatShortcutEdit, &QKeySequenceEdit::keySequenceChanged, this, [this, clampToSingleShortcut]() {
+        clampToSingleShortcut(m_toggleChatShortcutEdit);
+        updateShortcutAndVisionUiState();
+    });
+    connect(m_captureScreenShortcutEdit, &QKeySequenceEdit::keySequenceChanged, this, [this, clampToSingleShortcut]() {
+        clampToSingleShortcut(m_captureScreenShortcutEdit);
+        updateShortcutAndVisionUiState();
+    });
+    connect(m_clearToggleChatShortcutButton, &QPushButton::clicked, this, [this]() {
+        m_toggleChatShortcutEdit->clear();
+        updateShortcutAndVisionUiState();
+    });
+    connect(m_resetToggleChatShortcutButton, &QPushButton::clicked, this, [this]() {
+        m_toggleChatShortcutEdit->setKeySequence(
+            QKeySequence::fromString(DesktopShortcutController::defaultToggleChatShortcut(), QKeySequence::PortableText));
+        updateShortcutAndVisionUiState();
+    });
+    connect(m_clearCaptureShortcutButton, &QPushButton::clicked, this, [this]() {
+        m_captureScreenShortcutEdit->clear();
+        updateShortcutAndVisionUiState();
+    });
+    connect(m_resetCaptureShortcutButton, &QPushButton::clicked, this, [this]() {
+        m_captureScreenShortcutEdit->setKeySequence(
+            QKeySequence::fromString(DesktopShortcutController::defaultCaptureScreenShortcut(), QKeySequence::PortableText));
+        updateShortcutAndVisionUiState();
+    });
+    connect(m_visionProviderModeComboBox, &QComboBox::currentIndexChanged, this, [this]() {
+        updateShortcutAndVisionUiState();
+    });
+    connect(m_resetChatInputPositionButton, &QPushButton::clicked, this, [this]() {
+        m_chatInputPositionResetRequested = true;
+        m_resetChatInputPositionButton->setEnabled(false);
+        m_chatInputPositionStatusLabel->setText(QStringLiteral("已标记恢复默认位置（点击保存后生效）"));
     });
     connect(m_codexHookInstallButton, &QPushButton::clicked, this, [this]() {
         handleInstallOrFixAgentHook(AgentHookTarget::Codex);
@@ -1911,6 +2156,12 @@ SettingsDialog::SettingsDialog(
     });
     connect(m_antigravityHookUninstallButton, &QPushButton::clicked, this, [this]() {
         handleUninstallAgentHook(AgentHookTarget::Antigravity);
+    });
+    connect(m_dshHookInstallButton, &QPushButton::clicked, this, [this]() {
+        handleInstallOrFixAgentHook(AgentHookTarget::Dsh);
+    });
+    connect(m_dshHookUninstallButton, &QPushButton::clicked, this, [this]() {
+        handleUninstallAgentHook(AgentHookTarget::Dsh);
     });
     connect(m_openDshTemplatesButton, &QPushButton::clicked, this, [this]() {
         openAgentTemplatesDirectory();
@@ -1954,6 +2205,7 @@ SettingsDialog::SettingsDialog(
     refreshWebCapabilityStatus();
     refreshAgentHookStatuses();
     loadSelectedCharacterPersona();
+    updateShortcutAndVisionUiState();
     captureInitialSettingsSnapshot();
 }
 
@@ -2044,13 +2296,93 @@ AppConfig SettingsDialog::appConfig() const
     config.sedentaryReminderMinutes = qBound(30, m_sedentaryReminderMinutesSpinBox->value(), 180);
     config.enableAgentBridge = m_enableAgentBridgeCheckBox->isChecked();
     config.showAgentStatusBar = m_showAgentStatusBarCheckBox->isChecked();
+    config.pinAgentStatusBar = m_pinAgentStatusBarCheckBox->isChecked();
     config.agentBubbleNotifyLevel = m_agentBubbleNotifyLevelComboBox->currentData().toString().trimmed();
     if (config.agentBubbleNotifyLevel.isEmpty())
     {
         config.agentBubbleNotifyLevel = QStringLiteral("attention");
     }
     config.agentAlertSoundEnabled = m_agentAlertSoundEnabledCheckBox->isChecked();
+    config.enableGlobalShortcuts = m_enableGlobalShortcutsCheckBox->isChecked();
+    config.toggleChatShortcut = m_toggleChatShortcutEdit->keySequence().toString(QKeySequence::PortableText).trimmed();
+    config.captureScreenShortcut = m_captureScreenShortcutEdit->keySequence().toString(QKeySequence::PortableText).trimmed();
+    config.visionProviderMode = m_visionProviderModeComboBox->currentData().toString().trimmed();
+    if (config.visionProviderMode.isEmpty())
+    {
+        config.visionProviderMode = QStringLiteral("follow");
+    }
+    config.visionModelOverride = m_visionModelOverrideEdit->text().trimmed();
+    if (m_chatInputPositionResetRequested)
+    {
+        config.hasChatInputPosition = false;
+        config.chatInputPosition = QPoint();
+    }
     return config;
+}
+
+void SettingsDialog::setRuntimeShortcutStatusSummary(const QString &summary)
+{
+    m_runtimeShortcutStatusSummary = summary.trimmed();
+    updateShortcutAndVisionUiState();
+}
+
+void SettingsDialog::updateShortcutAndVisionUiState()
+{
+    const bool enabled = m_enableGlobalShortcutsCheckBox->isChecked();
+    m_toggleChatShortcutEdit->setEnabled(enabled);
+    m_clearToggleChatShortcutButton->setEnabled(enabled);
+    m_resetToggleChatShortcutButton->setEnabled(enabled);
+    m_captureScreenShortcutEdit->setEnabled(enabled);
+    m_clearCaptureShortcutButton->setEnabled(enabled);
+    m_resetCaptureShortcutButton->setEnabled(enabled);
+
+    const QString visionMode = m_visionProviderModeComboBox->currentData().toString().trimmed();
+    if (visionMode == QStringLiteral("follow"))
+    {
+        m_visionModelOverrideEdit->setPlaceholderText(
+            QStringLiteral("可选：留空则直接使用当前主 AI 模型；也可填写当前服务商下的其他多模态模型"));
+    }
+    else
+    {
+        m_visionModelOverrideEdit->setPlaceholderText(
+            QStringLiteral("可选：留空则使用「%1」分组在 AI 配置页已填的模型；也可指定该服务商下的其他多模态模型")
+                .arg(providerDisplayName(visionMode)));
+    }
+
+    if (!enabled)
+    {
+        m_shortcutStatusHintLabel->setText(QStringLiteral("全局快捷键已关闭，仍可通过右键菜单与输入框按钮使用识屏。"));
+        m_shortcutStatusHintLabel->setStyleSheet(QStringLiteral("color: #667085;"));
+        return;
+    }
+
+    const QString toggleRaw = m_toggleChatShortcutEdit->keySequence().toString(QKeySequence::PortableText).trimmed();
+    const QString captureRaw = m_captureScreenShortcutEdit->keySequence().toString(QKeySequence::PortableText).trimmed();
+    QString validationError;
+    if (!DesktopShortcutController::validateShortcutText(toggleRaw, &validationError)
+        || !DesktopShortcutController::validateShortcutText(captureRaw, &validationError))
+    {
+        m_shortcutStatusHintLabel->setText(validationError);
+        m_shortcutStatusHintLabel->setStyleSheet(QStringLiteral("color: #b42318;"));
+        return;
+    }
+
+    if (!toggleRaw.isEmpty() && toggleRaw == captureRaw)
+    {
+        m_shortcutStatusHintLabel->setText(QStringLiteral("两项快捷键不能相同，请修改其中一项或留空。"));
+        m_shortcutStatusHintLabel->setStyleSheet(QStringLiteral("color: #b42318;"));
+        return;
+    }
+
+    if (!m_runtimeShortcutStatusSummary.isEmpty())
+    {
+        m_shortcutStatusHintLabel->setText(QStringLiteral("当前生效状态：%1（修改后点击保存立即应用）").arg(m_runtimeShortcutStatusSummary));
+    }
+    else
+    {
+        m_shortcutStatusHintLabel->setText(QStringLiteral("点击保存后立即注册全局快捷键。"));
+    }
+    m_shortcutStatusHintLabel->setStyleSheet(QStringLiteral("color: #667085;"));
 }
 
 WeatherConfig SettingsDialog::weatherConfig() const
@@ -2073,8 +2405,15 @@ WebConfig SettingsDialog::webConfig() const
     config.enabled = m_webEnabledCheckBox->isChecked();
     config.rememberLastToggle = m_webRememberToggleCheckBox->isChecked();
     config.defaultToggleOn = m_webDefaultOnCheckBox->isChecked();
-    config.providerMode = WebCapabilityDetector::normalizedProviderMode(
-        m_webProviderModeComboBox->currentData().toString());
+    const QString activeProvider = normalizedProviderName(
+        m_providerComboBox != nullptr ? m_providerComboBox->currentData().toString() : m_currentProvider);
+    if (m_webProviderModeComboBox != nullptr)
+    {
+        const QString currentMode = WebCapabilityDetector::normalizedProviderMode(
+            m_webProviderModeComboBox->currentData().toString());
+        config.setModeForProvider(activeProvider, currentMode);
+    }
+    config.providerMode = config.modeForProvider(activeProvider);
     config.timeoutMs = qBound(3000, m_webTimeoutSpinBox->value(), 120000);
     config.showCitations = m_webShowCitationsCheckBox->isChecked();
     return config;
@@ -2130,7 +2469,37 @@ void SettingsDialog::refreshWebCapabilityStatus()
     const QString provider = normalizedProviderName(m_providerComboBox->currentData().toString());
     const AIConfig config = runtimeConfigFromForm(provider);
     const WebCapability capability = WebCapabilityDetector::detect(config, webConfig());
-    m_webCapabilityStatusLabel->setText(webCapabilityDisplayText(capability));
+    m_webCapabilityStatusLabel->setText(webCapabilityDisplayText(provider, capability));
+}
+
+void SettingsDialog::syncWebModeControlsForProvider(const QString &provider)
+{
+    const QString normalizedProvider = normalizedProviderName(provider);
+    if (m_webProviderModeRowLabel != nullptr)
+    {
+        m_webProviderModeRowLabel->setText(
+            QStringLiteral("Provider 模式（%1）").arg(providerDisplayName(normalizedProvider)));
+    }
+    if (m_webProviderModeComboBox != nullptr)
+    {
+        const QSignalBlocker blocker(m_webProviderModeComboBox);
+        const QString mode = WebCapabilityDetector::normalizedProviderMode(
+            m_webConfig.modeForProvider(normalizedProvider));
+        const int index = m_webProviderModeComboBox->findData(mode);
+        m_webProviderModeComboBox->setCurrentIndex(index >= 0 ? index : 0);
+    }
+}
+
+void SettingsDialog::cacheCurrentProviderWebMode()
+{
+    if (m_currentProvider.isEmpty() || m_webProviderModeComboBox == nullptr)
+    {
+        return;
+    }
+
+    const QString mode = WebCapabilityDetector::normalizedProviderMode(
+        m_webProviderModeComboBox->currentData().toString());
+    m_webConfig.setModeForProvider(m_currentProvider, mode);
 }
 
 void SettingsDialog::testWebMode()
@@ -2151,7 +2520,7 @@ void SettingsDialog::testWebMode()
 
     const QString provider = normalizedProviderName(m_providerComboBox->currentData().toString());
     AIConfig aiConfig = runtimeConfigFromForm(provider);
-    aiConfig.maxTokens = qMax(256, qMin(aiConfig.maxTokens, 1024));
+    aiConfig.maxTokens = qBound(1024, aiConfig.maxTokens, 4096);
 
     const WebCapability capability = WebCapabilityDetector::detect(aiConfig, config);
     refreshWebCapabilityStatus();
@@ -2223,6 +2592,27 @@ void SettingsDialog::accept()
             this,
             QStringLiteral("API Key 未保存"),
             QStringLiteral("当前平台不支持内置加密，且未允许明文保存。API Key 不会写入配置文件。"));
+    }
+
+    if (m_enableGlobalShortcutsCheckBox->isChecked())
+    {
+        const QString toggleRaw = m_toggleChatShortcutEdit->keySequence().toString(QKeySequence::PortableText).trimmed();
+        const QString captureRaw = m_captureScreenShortcutEdit->keySequence().toString(QKeySequence::PortableText).trimmed();
+        QString shortcutError;
+        if (!DesktopShortcutController::validateShortcutText(toggleRaw, &shortcutError)
+            || !DesktopShortcutController::validateShortcutText(captureRaw, &shortcutError))
+        {
+            QMessageBox::warning(this, QStringLiteral("快捷键格式无效"), shortcutError);
+            return;
+        }
+        if (!toggleRaw.isEmpty() && toggleRaw == captureRaw)
+        {
+            QMessageBox::warning(
+                this,
+                QStringLiteral("快捷键重复"),
+                QStringLiteral("“呼出/收起对话”与“区域框选识屏”的快捷键不能相同。"));
+            return;
+        }
     }
 
     AIConfigStore store;
@@ -2577,6 +2967,19 @@ void SettingsDialog::handleCustomProtocolChanged()
         m_pathEdit->setText(openAIDefaultPath);
     }
 
+    const QString currentMode = WebCapabilityDetector::normalizedProviderMode(
+        m_webConfig.modeForProvider(m_currentProvider));
+    const bool incompatibleGemini = (protocol == QStringLiteral("google-generative-language"))
+        && currentMode != QStringLiteral("auto")
+        && currentMode != QStringLiteral("gemini-grounding");
+    const bool incompatibleOpenAI = (protocol == QStringLiteral("openai-compatible"))
+        && currentMode == QStringLiteral("gemini-grounding");
+    if (incompatibleGemini || incompatibleOpenAI)
+    {
+        m_webConfig.setModeForProvider(m_currentProvider, QStringLiteral("auto"));
+        syncWebModeControlsForProvider(m_currentProvider);
+    }
+
     refreshWebCapabilityStatus();
 }
 
@@ -2632,8 +3035,10 @@ void SettingsDialog::resetCurrentProviderConfig()
     }
 
     m_configStore.providers.insert(provider, resetConfig);
+    m_webConfig.setModeForProvider(provider, QStringLiteral("auto"));
     m_currentProvider = provider;
     loadProviderConfig(provider);
+    syncWebModeControlsForProvider(provider);
     refreshWebCapabilityStatus();
     setTestStatus(
         isCustom
@@ -2658,8 +3063,10 @@ void SettingsDialog::switchProvider(const QString &provider)
     }
 
     cacheCurrentProvider();
+    cacheCurrentProviderWebMode();
     m_currentProvider = normalizedProvider;
     loadProviderConfig(normalizedProvider);
+    syncWebModeControlsForProvider(normalizedProvider);
     refreshWebCapabilityStatus();
 }
 
@@ -2949,7 +3356,7 @@ void SettingsDialog::exportConversationHistoryMarkdown()
 
     QString markdown;
     QTextStream stream(&markdown);
-    stream << "# QtDesktopPet 聊天记录\n\n";
+    stream << "# StellarPet 聊天记录\n\n";
     for (const ChatMessage &message : messages)
     {
         stream << "## " << chatRoleDisplayText(message.role);
@@ -4144,6 +4551,26 @@ void SettingsDialog::refreshAgentHookStatuses()
         m_antigravityHookStatusLabel,
         m_antigravityHookInstallButton,
         m_antigravityHookUninstallButton);
+
+    const AgentHookStatus dshStatus = AgentHookManager::inspect(AgentHookTarget::Dsh, expectedBridge);
+    if (dshStatus.detectedProfiles.size() >= 2)
+    {
+        m_dshHookNameLabel->setText(
+            QStringLiteral("DSH (%1 个 Profile：%2)")
+                .arg(dshStatus.detectedProfiles.size())
+                .arg(dshStatus.detectedProfiles.join(QStringLiteral(", "))));
+        m_dshHookNameLabel->setToolTip(dshStatus.targetConfigPaths.join(QLatin1Char('\n')));
+    }
+    else
+    {
+        m_dshHookNameLabel->setText(QStringLiteral("DSH (%1)").arg(dshStatus.configPath));
+        m_dshHookNameLabel->setToolTip(dshStatus.configPath);
+    }
+    applyAgentHookStatusToRow(
+        dshStatus,
+        m_dshHookStatusLabel,
+        m_dshHookInstallButton,
+        m_dshHookUninstallButton);
 }
 
 void SettingsDialog::handleInstallOrFixAgentHook(AgentHookTarget target)
@@ -4151,39 +4578,131 @@ void SettingsDialog::handleInstallOrFixAgentHook(AgentHookTarget target)
     const QString bridgeExe = AgentHookManager::defaultBridgeExecutablePath();
     if (!QFileInfo::exists(bridgeExe))
     {
-        const QString msg = QStringLiteral("当前目录未找到 QtDesktopPetBridge.exe（%1）。请先同时构建 QtDesktopPetBridge 目标或使用完整发布包。")
+        const QString msg = QStringLiteral("当前目录未找到 StellarPetBridge.exe（%1）。请先同时构建 StellarPetBridge 目标或使用完整发布包。")
             .arg(QDir::toNativeSeparators(bridgeExe));
         setAgentHookActionStatus(msg, QStringLiteral("error"));
         QMessageBox::warning(this, QStringLiteral("缺少桥接程序"), msg);
         return;
     }
 
+    QString dshPluginScript;
+    if (target == AgentHookTarget::Dsh)
+    {
+        dshPluginScript = AgentHookManager::defaultDshPluginScriptPath(bridgeExe);
+        if (dshPluginScript.isEmpty() || !QFileInfo::exists(dshPluginScript))
+        {
+            const QString msg = QStringLiteral(
+                "当前目录缺少 DSH Cordis 插件模板（%1）。请先完整构建项目（使 CMake 同步示例目录）或使用完整发布包。")
+                .arg(QDir::toNativeSeparators(dshPluginScript));
+            setAgentHookActionStatus(msg, QStringLiteral("error"));
+            QMessageBox::warning(this, QStringLiteral("缺少 DSH 插件模板"), msg);
+            return;
+        }
+    }
+
     const AgentHookStatus current = AgentHookManager::inspect(target, bridgeExe);
     if (current.state == AgentHookInstallState::ConfigInvalid)
     {
-        const QString msg = QStringLiteral("%1 配置文件当前不是合法 JSON，为保护你的既有配置已拒绝覆盖：\n%2")
-            .arg(AgentHookManager::targetDisplayName(target), current.configPath);
-        setAgentHookActionStatus(QStringLiteral("%1 配置 JSON 损坏，已中止修改。").arg(AgentHookManager::targetDisplayName(target)), QStringLiteral("error"));
+        const QString msg = (target == AgentHookTarget::Dsh)
+            ? QStringLiteral("DSH 配置文件格式或语法受限，为保护你的既有配置已拒绝自动修改：\n%1\n\n%2")
+                .arg(current.configPath, current.detail)
+            : QStringLiteral("%1 配置文件当前不是合法 JSON，为保护你的既有配置已拒绝覆盖：\n%2")
+                .arg(AgentHookManager::targetDisplayName(target), current.configPath);
+        setAgentHookActionStatus(
+            QStringLiteral("%1 配置格式异常，已中止修改。").arg(AgentHookManager::targetDisplayName(target)),
+            QStringLiteral("error"));
         QMessageBox::warning(this, QStringLiteral("配置文件格式异常"), msg);
         return;
     }
 
-    const QString safetyNote = (target == AgentHookTarget::Codex)
-        ? QStringLiteral("仅在 hooks 中合并 QtDesktopPetBridge 条目，绝不修改 config.toml。")
-        : QStringLiteral("仅写入独立键 qt-desktop-pet-status，绝不挂载 PreToolUse。");
-    const QString confirmText = QStringLiteral(
-        "确定要写入 %1 Hook 配置吗？\n\n"
-        "目标文件：%2\n"
-        "桥接程序：%3\n"
-        "安全保护：若目标文件已存在，会先创建 .bak 备份并保留其他 Hook；%4")
-        .arg(AgentHookManager::targetDisplayName(target), current.configPath, QDir::toNativeSeparators(bridgeExe), safetyNote);
-
-    if (QMessageBox::question(this, QStringLiteral("确认接入外部 Agent"), confirmText) != QMessageBox::Yes)
+    AgentHookOperationResult op;
+    if (target == AgentHookTarget::Dsh)
     {
-        return;
+        QStringList selectedProfiles;
+        if (current.detectedProfiles.size() >= 2)
+        {
+            QStringList options;
+            options.append(QStringLiteral("全部已有 Profile (%1)")
+                .arg(current.detectedProfiles.join(QStringLiteral(", "))));
+            for (const QString &profile : current.detectedProfiles)
+            {
+                options.append(QStringLiteral("仅 %1 (%2)")
+                    .arg(profile, QDir::toNativeSeparators(AgentHookManager::resolveDshConfigPathForProfile(profile))));
+            }
+            bool ok = false;
+            const QString chosen = QInputDialog::getItem(
+                this,
+                QStringLiteral("选择 DSH Profile"),
+                QStringLiteral("检测到多个 DSH Profile，请选择要写入或修复的目标："),
+                options,
+                0,
+                false,
+                &ok);
+            if (!ok || chosen.isEmpty())
+            {
+                return;
+            }
+            const int chosenIdx = options.indexOf(chosen);
+            if (chosenIdx <= 0)
+            {
+                selectedProfiles = current.detectedProfiles;
+            }
+            else
+            {
+                selectedProfiles = QStringList{current.detectedProfiles.at(chosenIdx - 1)};
+            }
+        }
+
+        QStringList previewPaths;
+        if (selectedProfiles.isEmpty())
+        {
+            previewPaths.append(current.configPath);
+        }
+        else
+        {
+            for (const QString &profile : selectedProfiles)
+            {
+                previewPaths.append(QDir::toNativeSeparators(AgentHookManager::resolveDshConfigPathForProfile(profile)));
+            }
+        }
+
+        const QString pluginUrl = AgentHookManager::buildDshPluginFileUrl(dshPluginScript);
+        const QString confirmText = QStringLiteral(
+            "确定要写入 DSH Cordis 插件补丁吗？\n\n"
+            "目标文件：\n  - %1\n"
+            "插件 URL：%2\n"
+            "桥接程序：%3\n\n"
+            "安全保护：若目标文件已存在，会先创建 .bak 备份并原样保留其他补丁与注释（同时自动升级或清除旧版 qt-desktop-pet-status）。\n"
+            "注意：写入后请完全退出并重启 DSH 生效；若后续移动桌宠目录请点击修复路径，卸载前请先点击解除接入。")
+            .arg(previewPaths.join(QStringLiteral("\n  - ")), pluginUrl, QDir::toNativeSeparators(bridgeExe));
+
+        if (QMessageBox::question(this, QStringLiteral("确认接入 DSH"), confirmText) != QMessageBox::Yes)
+        {
+            return;
+        }
+
+        op = AgentHookManager::installOrUpdateDsh(bridgeExe, selectedProfiles, dshPluginScript);
+    }
+    else
+    {
+        const QString safetyNote = (target == AgentHookTarget::Codex)
+            ? QStringLiteral("仅在 hooks 中合并 StellarPetBridge 条目（并自动清除旧版 QtDesktopPetBridge 残留），绝不修改 config.toml。")
+            : QStringLiteral("仅写入独立键 stellar-pet-status（并自动移除旧键 qt-desktop-pet-status），绝不挂载 PreToolUse。");
+        const QString confirmText = QStringLiteral(
+            "确定要写入 %1 Hook 配置吗？\n\n"
+            "目标文件：%2\n"
+            "桥接程序：%3\n"
+            "安全保护：若目标文件已存在，会先创建 .bak 备份并保留其他 Hook；%4")
+            .arg(AgentHookManager::targetDisplayName(target), current.configPath, QDir::toNativeSeparators(bridgeExe), safetyNote);
+
+        if (QMessageBox::question(this, QStringLiteral("确认接入外部 Agent"), confirmText) != QMessageBox::Yes)
+        {
+            return;
+        }
+
+        op = AgentHookManager::installOrUpdate(target, bridgeExe);
     }
 
-    const AgentHookOperationResult op = AgentHookManager::installOrUpdate(target, bridgeExe);
     refreshAgentHookStatuses();
     if (!op.success)
     {
@@ -4206,18 +4725,32 @@ void SettingsDialog::handleUninstallAgentHook(AgentHookTarget target)
     const AgentHookStatus current = AgentHookManager::inspect(target, bridgeExe);
     if (current.state == AgentHookInstallState::ConfigInvalid)
     {
-        const QString msg = QStringLiteral("%1 配置文件当前不是合法 JSON，无法自动修改：\n%2")
-            .arg(AgentHookManager::targetDisplayName(target), current.configPath);
-        setAgentHookActionStatus(QStringLiteral("%1 配置 JSON 损坏，已中止卸载。").arg(AgentHookManager::targetDisplayName(target)), QStringLiteral("error"));
+        const QString msg = (target == AgentHookTarget::Dsh)
+            ? QStringLiteral("DSH 配置文件格式或语法受限，无法自动修改：\n%1\n\n%2")
+                .arg(current.configPath, current.detail)
+            : QStringLiteral("%1 配置文件当前不是合法 JSON，无法自动修改：\n%2")
+                .arg(AgentHookManager::targetDisplayName(target), current.configPath);
+        setAgentHookActionStatus(
+            QStringLiteral("%1 配置格式异常，已中止卸载。").arg(AgentHookManager::targetDisplayName(target)),
+            QStringLiteral("error"));
         QMessageBox::warning(this, QStringLiteral("配置文件格式异常"), msg);
         return;
     }
 
-    const QString confirmText = QStringLiteral(
-        "确定要解除 %1 的外部状态接入吗？\n\n"
-        "目标文件：%2\n"
-        "将先创建 .bak 备份并仅移除 QtDesktopPetBridge 相关条目，其余用户 Hook 保持不变。")
-        .arg(AgentHookManager::targetDisplayName(target), current.configPath);
+    const QString targetPathDisplay = (target == AgentHookTarget::Dsh && !current.targetConfigPaths.isEmpty())
+        ? current.targetConfigPaths.join(QStringLiteral("\n  - "))
+        : current.configPath;
+    const QString confirmText = (target == AgentHookTarget::Dsh)
+        ? QStringLiteral(
+            "确定要解除 DSH 的外部状态接入吗？\n\n"
+            "目标文件：\n  - %1\n"
+            "将先创建 .bak 备份并仅移除 stellar-pet-status / qt-desktop-pet-status 条目，其余补丁与注释保持不变；重启 DSH 后生效。")
+            .arg(targetPathDisplay)
+        : QStringLiteral(
+            "确定要解除 %1 的外部状态接入吗？\n\n"
+            "目标文件：%2\n"
+            "将先创建 .bak 备份并仅移除 StellarPetBridge 相关条目（含历史 QtDesktopPetBridge 残留），其余用户 Hook 保持不变。")
+            .arg(AgentHookManager::targetDisplayName(target), targetPathDisplay);
     if (QMessageBox::question(this, QStringLiteral("确认解除接入"), confirmText) != QMessageBox::Yes)
     {
         return;
@@ -4247,7 +4780,7 @@ void SettingsDialog::openAgentTemplatesDirectory()
     {
         QDesktopServices::openUrl(QUrl::fromLocalFile(templatesDir));
         setAgentHookActionStatus(
-            QStringLiteral("已打开模板目录（DSH 请参考其中的 dsh-cordis-plugin.js 手动配置）：%1")
+            QStringLiteral("已打开外部 Agent 配置模板与自检脚本目录：%1")
                 .arg(QDir::toNativeSeparators(templatesDir)),
             QStringLiteral("info"));
         return;
@@ -4260,7 +4793,7 @@ void SettingsDialog::openAgentTemplatesDirectory()
         QStringLiteral(
             "当前运行目录未随附仓库 examples/agent_bridge 示例目录。\n\n"
             "你可以在 DeepSeek Harness (DSH) 的 Cordis 插件或自定义脚本中直接调用当前目录的桥接程序：\n"
-            "%1\\QtDesktopPetBridge.exe --source dsh --state working --summary \"DSH running\"")
+            "%1\\StellarPetBridge.exe --source dsh --state working --summary \"DSH running\"")
             .arg(appDir));
 }
 
@@ -4275,7 +4808,7 @@ void SettingsDialog::testAgentBridgeConnection()
     if (!QFileInfo::exists(bridgeExe))
     {
         setAgentHookActionStatus(
-            QStringLiteral("未找到 QtDesktopPetBridge.exe，无法执行联动测试：%1").arg(QDir::toNativeSeparators(bridgeExe)),
+            QStringLiteral("未找到 StellarPetBridge.exe，无法执行联动测试：%1").arg(QDir::toNativeSeparators(bridgeExe)),
             QStringLiteral("error"));
         return;
     }
@@ -4323,7 +4856,7 @@ void SettingsDialog::testAgentBridgeConnection()
         m_agentBridgeTestProcess = nullptr;
         procGuard->deleteLater();
         m_testAgentBridgeButton->setEnabled(true);
-        setAgentHookActionStatus(QStringLiteral("启动 QtDesktopPetBridge.exe 失败：%1").arg(errText), QStringLiteral("error"));
+        setAgentHookActionStatus(QStringLiteral("启动 StellarPetBridge.exe 失败：%1").arg(errText), QStringLiteral("error"));
     });
 
     QTimer::singleShot(3000, this, [this, procGuard]() {

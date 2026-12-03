@@ -1,6 +1,7 @@
 #include "WebProtocolCodec.h"
 
 #include "../ai/AIDiagnostics.h"
+#include "../ai/MultimodalMessageCodec.h"
 
 #include <QJsonArray>
 #include <QJsonDocument>
@@ -8,6 +9,8 @@
 #include <QJsonValue>
 #include <QSet>
 #include <QStringList>
+#include <QStringView>
+#include <QUrlQuery>
 #include <QtGlobal>
 
 namespace
@@ -63,14 +66,14 @@ QJsonArray openAIChatMessagesArray(const ChatRequest &request)
     for (const ChatMessage &message : request.messages)
     {
         const QString content = message.content.trimmed();
-        if (content.isEmpty())
+        if (content.isEmpty() && !MultimodalMessageCodec::hasImageAttachments(message))
         {
             continue;
         }
 
         QJsonObject item;
         item.insert(QStringLiteral("role"), message.role.trimmed().isEmpty() ? QStringLiteral("user") : message.role.trimmed());
-        item.insert(QStringLiteral("content"), message.content);
+        item.insert(QStringLiteral("content"), MultimodalMessageCodec::buildOpenAIChatContent(message));
         messages.append(item);
     }
     return messages;
@@ -80,7 +83,7 @@ QJsonObject openAIInputMessage(const ChatMessage &message)
 {
     QJsonObject item;
     item.insert(QStringLiteral("role"), message.role == QStringLiteral("assistant") ? QStringLiteral("assistant") : QStringLiteral("user"));
-    item.insert(QStringLiteral("content"), message.content);
+    item.insert(QStringLiteral("content"), MultimodalMessageCodec::buildOpenAIResponsesContent(message));
     return item;
 }
 
@@ -93,37 +96,12 @@ bool isThinkingContentType(const QString &type)
         || type.compare(QStringLiteral("refusal"), Qt::CaseInsensitive) == 0;
 }
 
-QString stripLeadingThinkBlocks(QString text)
-{
-    const QString openTag = QStringLiteral("<think>");
-    const QString closeTag = QStringLiteral("</think>");
-
-    while (true)
-    {
-        const QString trimmed = text.trimmed();
-        if (!trimmed.startsWith(openTag, Qt::CaseInsensitive))
-        {
-            break;
-        }
-
-        const int closeIndex = trimmed.indexOf(closeTag, openTag.size(), Qt::CaseInsensitive);
-        if (closeIndex < 0)
-        {
-            break;
-        }
-
-        text = trimmed.mid(closeIndex + closeTag.size()).trimmed();
-    }
-
-    return text;
-}
-
 QString extractMessageText(const QJsonObject &message)
 {
     const QJsonValue contentValue = message.value(QStringLiteral("content"));
     if (contentValue.isString())
     {
-        return stripLeadingThinkBlocks(contentValue.toString());
+        return MultimodalMessageCodec::stripLeadingThinkBlocks(contentValue.toString());
     }
 
     if (!contentValue.isArray())
@@ -158,10 +136,10 @@ QString extractMessageText(const QJsonObject &message)
             result += text;
         }
     }
-    return stripLeadingThinkBlocks(result);
+    return MultimodalMessageCodec::stripLeadingThinkBlocks(result);
 }
 
-QString textFromGeminiCandidate(const QJsonObject &candidate)
+QString rawTextFromGeminiCandidate(const QJsonObject &candidate)
 {
     const QJsonObject content = candidate.value(QStringLiteral("content")).toObject();
     const QJsonArray parts = content.value(QStringLiteral("parts")).toArray();
@@ -187,7 +165,55 @@ QString textFromGeminiCandidate(const QJsonObject &candidate)
         }
     }
 
-    return stripLeadingThinkBlocks(result);
+    return result;
+}
+
+QString textFromGeminiCandidate(const QJsonObject &candidate)
+{
+    return MultimodalMessageCodec::stripLeadingThinkBlocks(rawTextFromGeminiCandidate(candidate));
+}
+
+QString extractChatDeltaText(const QJsonObject &delta)
+{
+    const QJsonValue contentValue = delta.value(QStringLiteral("content"));
+    if (contentValue.isString())
+    {
+        return contentValue.toString();
+    }
+
+    if (!contentValue.isArray())
+    {
+        return {};
+    }
+
+    QString result;
+    const QJsonArray parts = contentValue.toArray();
+    for (const QJsonValue &partValue : parts)
+    {
+        if (partValue.isString())
+        {
+            result += partValue.toString();
+            continue;
+        }
+        if (!partValue.isObject())
+        {
+            continue;
+        }
+
+        const QJsonObject partObject = partValue.toObject();
+        const QString partType = partObject.value(QStringLiteral("type")).toString();
+        if (partObject.value(QStringLiteral("thought")).toBool(false) || isThinkingContentType(partType))
+        {
+            continue;
+        }
+
+        const QString text = partObject.value(QStringLiteral("text")).toString();
+        if (!text.isEmpty())
+        {
+            result += text;
+        }
+    }
+    return result;
 }
 
 bool isHttpUrl(const QString &url)
@@ -489,10 +515,629 @@ bool isDeepSeekWebSearchCall(const QJsonObject &call)
         || kind.compare(QStringLiteral("web_search"), Qt::CaseInsensitive) == 0
         || name.contains(QStringLiteral("web_search"), Qt::CaseInsensitive);
 }
+
+bool hasGeminiGroundingEvidence(const QJsonObject &candidate)
+{
+    const QJsonObject grounding = candidate.value(QStringLiteral("groundingMetadata")).toObject();
+    return !grounding.value(QStringLiteral("webSearchQueries")).toArray().isEmpty()
+        || !grounding.value(QStringLiteral("groundingChunks")).toArray().isEmpty()
+        || !grounding.value(QStringLiteral("groundingSupports")).toArray().isEmpty()
+        || !grounding.value(QStringLiteral("searchEntryPoint")).toObject().isEmpty();
+}
+
+QString maxTokensExhaustedMessage()
+{
+    return QStringLiteral("模型思考耗尽了当前最大输出长度（Max Tokens），未生成正式回复。请在「设置 → AI 配置」中调大 Max Tokens（建议 8192）。");
+}
+
+bool isResponsesTokenLimitHit(const QJsonObject &responseObj)
+{
+    const QString status = responseObj.value(QStringLiteral("status")).toString().trimmed();
+    const QString reason = responseObj.value(QStringLiteral("incomplete_details"))
+        .toObject()
+        .value(QStringLiteral("reason"))
+        .toString()
+        .trimmed();
+    return reason == QStringLiteral("max_output_tokens")
+        || status == QStringLiteral("incomplete");
+}
+
+WebChatResponse parseOpenAIResponsesObject(const QJsonObject &root, int httpStatus)
+{
+    QString content = root.value(QStringLiteral("output_text")).toString();
+    const bool hasTopLevelOutputText = !content.trimmed().isEmpty();
+    QString collectedOutputText;
+    QVector<WebCitation> citations;
+    QSet<QString> seenUrls;
+    bool usedWeb = false;
+
+    const QJsonArray output = root.value(QStringLiteral("output")).toArray();
+    for (const QJsonValue &outputValue : output)
+    {
+        if (!outputValue.isObject())
+        {
+            continue;
+        }
+
+        const QJsonObject outputItem = outputValue.toObject();
+        const QString type = outputItem.value(QStringLiteral("type")).toString();
+        if (type.contains(QStringLiteral("web_search"), Qt::CaseInsensitive))
+        {
+            usedWeb = true;
+            collectSourceObjectsRecursive(outputItem, &citations, &seenUrls, QStringLiteral("OpenAI Web Search"));
+        }
+
+        const bool collectTextFromItem = type.isEmpty()
+            || type.compare(QStringLiteral("message"), Qt::CaseInsensitive) == 0;
+        const QJsonArray contentItems = outputItem.value(QStringLiteral("content")).toArray();
+        for (const QJsonValue &contentValue : contentItems)
+        {
+            if (!contentValue.isObject())
+            {
+                continue;
+            }
+
+            const QJsonObject contentItem = contentValue.toObject();
+            const QString contentType = contentItem.value(QStringLiteral("type")).toString();
+            const QString text = contentItem.value(QStringLiteral("text")).toString();
+            if (collectTextFromItem
+                && !hasTopLevelOutputText
+                && !isThinkingContentType(contentType)
+                && !text.isEmpty())
+            {
+                collectedOutputText += text;
+            }
+            collectOpenAIAnnotations(contentItem.value(QStringLiteral("annotations")).toArray(), &citations, &seenUrls);
+        }
+    }
+
+    if (!hasTopLevelOutputText)
+    {
+        content = collectedOutputText;
+    }
+    content = MultimodalMessageCodec::stripLeadingThinkBlocks(content);
+
+    usedWeb = usedWeb || !citations.isEmpty();
+    if (content.trimmed().isEmpty())
+    {
+        const QString errorMsg = isResponsesTokenLimitHit(root)
+            ? maxTokensExhaustedMessage()
+            : QStringLiteral("联网响应内容为空。");
+        return {false, usedWeb, {}, errorMsg, citations, httpStatus};
+    }
+
+    return {true, usedWeb, content, {}, citations, httpStatus};
+}
+
+QString extractStreamErrorMessage(const QJsonObject &root, const QByteArray &dataPayload)
+{
+    const QString directError = AIDiagnostics::errorMessageFromBody(dataPayload);
+    if (!directError.isEmpty())
+    {
+        return directError;
+    }
+
+    const QJsonObject nestedError = root.value(QStringLiteral("response"))
+        .toObject()
+        .value(QStringLiteral("error"))
+        .toObject();
+    const QString nestedMessage = nestedError.value(QStringLiteral("message")).toString().trimmed();
+    if (!nestedMessage.isEmpty())
+    {
+        return nestedMessage;
+    }
+
+    const QString rootMessage = root.value(QStringLiteral("message")).toString().trimmed();
+    if (!rootMessage.isEmpty())
+    {
+        return rootMessage;
+    }
+
+    return QStringLiteral("联网流式响应返回错误。");
+}
+
+QString emptyContentErrorMessageForKind(WebProviderKind kind)
+{
+    if (kind == WebProviderKind::DeepSeekWebTools)
+    {
+        return QStringLiteral("DeepSeek 联网响应内容为空。");
+    }
+    if (kind == WebProviderKind::GeminiGrounding)
+    {
+        return QStringLiteral("Gemini 联网响应内容为空。");
+    }
+    return QStringLiteral("联网响应内容为空。");
+}
 }
 
 namespace WebProtocolCodec
 {
+void LeadingThinkStreamFilter::reset()
+{
+    m_state = State::InspectingStart;
+    m_pending.clear();
+    m_strippedAny = false;
+}
+
+QString LeadingThinkStreamFilter::feed(const QString &chunk)
+{
+    if (chunk.isEmpty())
+    {
+        return {};
+    }
+
+    if (m_state == State::Passthrough)
+    {
+        return chunk;
+    }
+
+    m_pending += chunk;
+    QString output;
+    while (true)
+    {
+        if (m_state == State::InspectingStart)
+        {
+            int firstNonSpace = 0;
+            while (firstNonSpace < m_pending.size() && m_pending.at(firstNonSpace).isSpace())
+            {
+                ++firstNonSpace;
+            }
+
+            if (firstNonSpace >= m_pending.size())
+            {
+                if (m_strippedAny)
+                {
+                    m_pending.clear();
+                }
+                else if (m_pending.size() > 64)
+                {
+                    m_state = State::Passthrough;
+                    output += m_pending;
+                    m_pending.clear();
+                }
+                break;
+            }
+
+            const QStringView view = QStringView(m_pending).mid(firstNonSpace);
+            const QString openTag = QStringLiteral("<think>");
+            if (view.size() < openTag.size())
+            {
+                if (QStringView(openTag).left(view.size()).compare(view, Qt::CaseInsensitive) == 0)
+                {
+                    break;
+                }
+
+                m_state = State::Passthrough;
+                if (m_strippedAny)
+                {
+                    m_pending.remove(0, firstNonSpace);
+                }
+                output += m_pending;
+                m_pending.clear();
+                break;
+            }
+
+            if (view.left(openTag.size()).compare(QStringView(openTag), Qt::CaseInsensitive) == 0)
+            {
+                m_pending.remove(0, firstNonSpace + openTag.size());
+                m_state = State::InsideThinkBlock;
+                continue;
+            }
+
+            m_state = State::Passthrough;
+            if (m_strippedAny)
+            {
+                m_pending.remove(0, firstNonSpace);
+            }
+            output += m_pending;
+            m_pending.clear();
+            break;
+        }
+
+        if (m_state == State::InsideThinkBlock)
+        {
+            const QString closeTag = QStringLiteral("</think>");
+            const int closeIdx = m_pending.indexOf(closeTag, 0, Qt::CaseInsensitive);
+            if (closeIdx >= 0)
+            {
+                m_pending.remove(0, closeIdx + closeTag.size());
+                m_strippedAny = true;
+                m_state = State::InspectingStart;
+                continue;
+            }
+
+            const int keepTail = closeTag.size() - 1;
+            if (m_pending.size() > keepTail)
+            {
+                m_pending.remove(0, m_pending.size() - keepTail);
+            }
+            break;
+        }
+
+        break;
+    }
+
+    return output;
+}
+
+QString LeadingThinkStreamFilter::flush()
+{
+    if (m_state == State::InspectingStart && !m_pending.isEmpty())
+    {
+        QString result;
+        if (m_strippedAny)
+        {
+            int firstNonSpace = 0;
+            while (firstNonSpace < m_pending.size() && m_pending.at(firstNonSpace).isSpace())
+            {
+                ++firstNonSpace;
+            }
+            result = m_pending.mid(firstNonSpace);
+        }
+        else
+        {
+            result = m_pending;
+        }
+        m_pending.clear();
+        m_state = State::Passthrough;
+        return result;
+    }
+
+    m_pending.clear();
+    return {};
+}
+
+void WebStreamAccumulator::reset(WebProviderKind kind)
+{
+    m_kind = kind;
+    m_thinkFilter.reset();
+    m_content.clear();
+    m_citations.clear();
+    m_seenUrls.clear();
+    m_blockReason.clear();
+    m_usedWeb = false;
+    m_sawSseData = false;
+    m_done = false;
+    m_hitTokenLimit = false;
+}
+
+bool WebStreamAccumulator::sawSseData() const
+{
+    return m_sawSseData;
+}
+
+bool WebStreamAccumulator::isDone() const
+{
+    return m_done;
+}
+
+bool WebStreamAccumulator::hasContent() const
+{
+    return !m_content.trimmed().isEmpty();
+}
+
+bool WebStreamAccumulator::feedSseEvent(
+    const QByteArray &eventType,
+    const QByteArray &dataPayload,
+    QString *textDeltaOut,
+    QString *errorMessageOut)
+{
+    if (textDeltaOut != nullptr)
+    {
+        textDeltaOut->clear();
+    }
+    if (errorMessageOut != nullptr)
+    {
+        errorMessageOut->clear();
+    }
+
+    m_sawSseData = true;
+    const QByteArray trimmedPayload = dataPayload.trimmed();
+    if (trimmedPayload.isEmpty())
+    {
+        return true;
+    }
+
+    if (trimmedPayload == "[DONE]")
+    {
+        m_done = true;
+        return true;
+    }
+
+    QJsonParseError parseError;
+    const QJsonDocument document = QJsonDocument::fromJson(trimmedPayload, &parseError);
+    if (parseError.error != QJsonParseError::NoError || !document.isObject())
+    {
+        return true;
+    }
+
+    const QJsonObject root = document.object();
+    const QString rootType = root.value(QStringLiteral("type")).toString();
+    const QString eventName = rootType.isEmpty() ? QString::fromUtf8(eventType.trimmed()) : rootType;
+
+    if (eventType.trimmed() == "error"
+        || eventName == QStringLiteral("error")
+        || eventName == QStringLiteral("response.failed")
+        || AIDiagnostics::hasErrorPayload(root))
+    {
+        if (errorMessageOut != nullptr)
+        {
+            *errorMessageOut = extractStreamErrorMessage(root, trimmedPayload);
+        }
+        return false;
+    }
+
+    const auto appendRawDelta = [this, textDeltaOut](const QString &rawDelta) {
+        if (rawDelta.isEmpty())
+        {
+            return;
+        }
+        const QString filtered = m_thinkFilter.feed(rawDelta);
+        if (!filtered.isEmpty())
+        {
+            m_content += filtered;
+            if (textDeltaOut != nullptr)
+            {
+                *textDeltaOut += filtered;
+            }
+        }
+    };
+
+    if (m_kind == WebProviderKind::OpenAIResponses)
+    {
+        if (eventName == QStringLiteral("response.output_text.delta"))
+        {
+            appendRawDelta(root.value(QStringLiteral("delta")).toString());
+            return true;
+        }
+
+        if (eventName.contains(QStringLiteral("web_search"), Qt::CaseInsensitive))
+        {
+            m_usedWeb = true;
+            collectSourceObjectsRecursive(root, &m_citations, &m_seenUrls, QStringLiteral("OpenAI Web Search"));
+        }
+
+        if (eventName == QStringLiteral("response.output_item.added")
+            || eventName == QStringLiteral("response.output_item.done"))
+        {
+            const QJsonObject item = root.value(QStringLiteral("item")).toObject();
+            const QString itemType = item.value(QStringLiteral("type")).toString();
+            if (itemType.contains(QStringLiteral("web_search"), Qt::CaseInsensitive))
+            {
+                m_usedWeb = true;
+                collectSourceObjectsRecursive(item, &m_citations, &m_seenUrls, QStringLiteral("OpenAI Web Search"));
+            }
+
+            const QJsonArray contentItems = item.value(QStringLiteral("content")).toArray();
+            for (const QJsonValue &contentValue : contentItems)
+            {
+                if (contentValue.isObject())
+                {
+                    collectOpenAIAnnotations(
+                        contentValue.toObject().value(QStringLiteral("annotations")).toArray(),
+                        &m_citations,
+                        &m_seenUrls);
+                }
+            }
+            return true;
+        }
+
+        if (eventName == QStringLiteral("response.output_text.annotation.added"))
+        {
+            const QJsonObject annotation = root.value(QStringLiteral("annotation")).toObject();
+            if (!annotation.isEmpty())
+            {
+                QJsonArray wrapper;
+                wrapper.append(annotation);
+                collectOpenAIAnnotations(wrapper, &m_citations, &m_seenUrls);
+            }
+            return true;
+        }
+
+        if (eventName == QStringLiteral("response.content_part.added")
+            || eventName == QStringLiteral("response.content_part.done"))
+        {
+            const QJsonObject part = root.value(QStringLiteral("part")).toObject();
+            collectOpenAIAnnotations(part.value(QStringLiteral("annotations")).toArray(), &m_citations, &m_seenUrls);
+            return true;
+        }
+
+        if (eventName == QStringLiteral("response.completed")
+            || eventName == QStringLiteral("response.done")
+            || eventName == QStringLiteral("response.incomplete"))
+        {
+            m_done = true;
+            if (eventName == QStringLiteral("response.incomplete"))
+            {
+                m_hitTokenLimit = true;
+            }
+            const QJsonObject responseObj = root.value(QStringLiteral("response")).toObject();
+            if (!responseObj.isEmpty())
+            {
+                if (isResponsesTokenLimitHit(responseObj))
+                {
+                    m_hitTokenLimit = true;
+                }
+                const WebChatResponse completed = parseOpenAIResponsesObject(responseObj, 200);
+                if (completed.usedWeb)
+                {
+                    m_usedWeb = true;
+                }
+                for (const WebCitation &citation : completed.citations)
+                {
+                    appendCitation(&m_citations, &m_seenUrls, citation.title, citation.url, citation.sourceName);
+                }
+                if (m_content.trimmed().isEmpty())
+                {
+                    const QString flushed = m_thinkFilter.flush();
+                    if (!flushed.isEmpty())
+                    {
+                        m_content += flushed;
+                        if (textDeltaOut != nullptr)
+                        {
+                            *textDeltaOut += flushed;
+                        }
+                    }
+                    if (m_content.trimmed().isEmpty() && completed.success && !completed.content.trimmed().isEmpty())
+                    {
+                        m_content = completed.content;
+                        if (textDeltaOut != nullptr)
+                        {
+                            *textDeltaOut += completed.content;
+                        }
+                    }
+                }
+            }
+            return true;
+        }
+
+        return true;
+    }
+
+    if (m_kind == WebProviderKind::OpenAIChatSearch || m_kind == WebProviderKind::DeepSeekWebTools)
+    {
+        const bool isDeepSeek = (m_kind == WebProviderKind::DeepSeekWebTools);
+        const QString sourceName = isDeepSeek
+            ? QStringLiteral("DeepSeek Web Search")
+            : QStringLiteral("OpenAI Web Search");
+
+        collectRootCitationsArray(root, &m_citations, &m_seenUrls, sourceName);
+
+        const QJsonArray choices = root.value(QStringLiteral("choices")).toArray();
+        if (choices.isEmpty() || !choices.first().isObject())
+        {
+            return true;
+        }
+
+        const QJsonObject choice = choices.first().toObject();
+        const QJsonObject delta = choice.value(QStringLiteral("delta")).toObject();
+        const QJsonObject message = choice.value(QStringLiteral("message")).toObject();
+
+        collectChatAnnotations(delta.value(QStringLiteral("annotations")).toArray(), &m_citations, &m_seenUrls, sourceName, isDeepSeek);
+        collectChatAnnotations(message.value(QStringLiteral("annotations")).toArray(), &m_citations, &m_seenUrls, sourceName, isDeepSeek);
+
+        if (isDeepSeek)
+        {
+            const auto collectDeepSeekToolCalls = [this](const QJsonArray &calls) {
+                for (const QJsonValue &callValue : calls)
+                {
+                    if (!callValue.isObject())
+                    {
+                        continue;
+                    }
+                    const QJsonObject call = callValue.toObject();
+                    if (isDeepSeekWebSearchCall(call))
+                    {
+                        m_usedWeb = true;
+                        collectSourceObjectsRecursive(call, &m_citations, &m_seenUrls, QStringLiteral("DeepSeek Web Search"));
+                    }
+                }
+            };
+            collectDeepSeekToolCalls(delta.value(QStringLiteral("server_tool_calls")).toArray());
+            collectDeepSeekToolCalls(message.value(QStringLiteral("server_tool_calls")).toArray());
+            collectDeepSeekToolCalls(choice.value(QStringLiteral("server_tool_calls")).toArray());
+        }
+
+        QString rawDelta = extractChatDeltaText(delta);
+        if (rawDelta.isEmpty() && m_content.isEmpty() && !message.isEmpty())
+        {
+            rawDelta = extractMessageText(message);
+        }
+        appendRawDelta(rawDelta);
+
+        const QString finishReason = choice.value(QStringLiteral("finish_reason")).toString().trimmed();
+        if (!finishReason.isEmpty())
+        {
+            m_done = true;
+            if (finishReason == QStringLiteral("length"))
+            {
+                m_hitTokenLimit = true;
+            }
+        }
+        return true;
+    }
+
+    if (m_kind == WebProviderKind::GeminiGrounding)
+    {
+        const QString blockReason = root.value(QStringLiteral("promptFeedback"))
+            .toObject()
+            .value(QStringLiteral("blockReason"))
+            .toString()
+            .trimmed();
+        if (!blockReason.isEmpty())
+        {
+            m_blockReason = blockReason;
+        }
+
+        const QJsonArray candidates = root.value(QStringLiteral("candidates")).toArray();
+        if (candidates.isEmpty() || !candidates.first().isObject())
+        {
+            return true;
+        }
+
+        const QJsonObject candidate = candidates.first().toObject();
+        collectGeminiGroundingCitations(candidate, &m_citations, &m_seenUrls);
+        if (hasGeminiGroundingEvidence(candidate))
+        {
+            m_usedWeb = true;
+        }
+
+        appendRawDelta(rawTextFromGeminiCandidate(candidate));
+        const QString finishReason = candidate.value(QStringLiteral("finishReason")).toString().trimmed();
+        if (!finishReason.isEmpty())
+        {
+            m_done = true;
+            if (finishReason == QStringLiteral("MAX_TOKENS"))
+            {
+                m_hitTokenLimit = true;
+            }
+        }
+        return true;
+    }
+
+    return true;
+}
+
+WebChatResponse WebStreamAccumulator::finalize(int httpStatus, QString *tailDeltaOut)
+{
+    if (tailDeltaOut != nullptr)
+    {
+        tailDeltaOut->clear();
+    }
+
+    const QString tail = m_thinkFilter.flush();
+    if (!tail.isEmpty())
+    {
+        m_content += tail;
+        if (tailDeltaOut != nullptr)
+        {
+            *tailDeltaOut = tail;
+        }
+    }
+
+    const bool usedWeb = m_usedWeb || !m_citations.isEmpty();
+    const QString cleanContent = MultimodalMessageCodec::stripLeadingThinkBlocks(m_content);
+    if (cleanContent.trimmed().isEmpty())
+    {
+        QString errorMsg;
+        if (!m_blockReason.isEmpty())
+        {
+            errorMsg = QStringLiteral("Gemini 联网请求被安全策略拦截（%1）。").arg(m_blockReason);
+        }
+        else if (m_hitTokenLimit)
+        {
+            errorMsg = maxTokensExhaustedMessage();
+        }
+        else
+        {
+            errorMsg = emptyContentErrorMessageForKind(m_kind);
+        }
+        return {false, usedWeb, {}, errorMsg, m_citations, httpStatus};
+    }
+
+    return {true, usedWeb, cleanContent, {}, m_citations, httpStatus};
+}
+
 QUrl buildOpenAIResponsesUrl(const AIConfig &config)
 {
     const QString baseUrl = normalizedBaseUrl(config.baseUrl);
@@ -554,7 +1199,7 @@ QUrl buildOpenAIChatUrl(const AIConfig &config)
     return QUrl(baseUrl + normalizedPath);
 }
 
-QUrl buildGeminiGroundingUrl(const AIConfig &config)
+QUrl buildGeminiGroundingUrl(const AIConfig &config, bool stream)
 {
     QString baseUrl = normalizedBaseUrl(config.baseUrl);
     if (baseUrl.isEmpty())
@@ -563,57 +1208,90 @@ QUrl buildGeminiGroundingUrl(const AIConfig &config)
     }
 
     const QString encodedModel = QString::fromUtf8(QUrl::toPercentEncoding(normalizedGeminiModel(config.model)));
+    QString fullUrl;
     if (baseUrl.contains(QStringLiteral(":generateContent"), Qt::CaseInsensitive)
         || baseUrl.contains(QStringLiteral(":streamGenerateContent"), Qt::CaseInsensitive))
     {
-        baseUrl.replace(QStringLiteral(":streamGenerateContent"), QStringLiteral(":generateContent"), Qt::CaseInsensitive);
+        if (stream)
+        {
+            baseUrl.replace(QStringLiteral(":generateContent"), QStringLiteral(":streamGenerateContent"), Qt::CaseInsensitive);
+        }
+        else
+        {
+            baseUrl.replace(QStringLiteral(":streamGenerateContent"), QStringLiteral(":generateContent"), Qt::CaseInsensitive);
+        }
         baseUrl.replace(QStringLiteral("{model}"), encodedModel);
-        return QUrl(baseUrl);
+        fullUrl = baseUrl;
+    }
+    else
+    {
+        QString path = config.path.trimmed();
+        if (path.isEmpty())
+        {
+            path = stream
+                ? QStringLiteral("/v1beta/models/{model}:streamGenerateContent")
+                : QStringLiteral("/v1beta/models/{model}:generateContent");
+        }
+
+        path = ensureLeadingSlash(path);
+        if (baseUrl.endsWith(QStringLiteral("/v1beta"), Qt::CaseInsensitive)
+            && path.startsWith(QStringLiteral("/v1beta/"), Qt::CaseInsensitive))
+        {
+            baseUrl.chop(7);
+        }
+        else if (baseUrl.endsWith(QStringLiteral("/v1"), Qt::CaseInsensitive)
+            && (path.startsWith(QStringLiteral("/v1/"), Qt::CaseInsensitive)
+                || path.startsWith(QStringLiteral("/v1beta/"), Qt::CaseInsensitive)))
+        {
+            baseUrl.chop(3);
+        }
+
+        if (stream && path.contains(QStringLiteral(":generateContent"), Qt::CaseInsensitive))
+        {
+            path.replace(QStringLiteral(":generateContent"), QStringLiteral(":streamGenerateContent"), Qt::CaseInsensitive);
+        }
+        else if (!stream && path.contains(QStringLiteral(":streamGenerateContent"), Qt::CaseInsensitive))
+        {
+            path.replace(QStringLiteral(":streamGenerateContent"), QStringLiteral(":generateContent"), Qt::CaseInsensitive);
+        }
+
+        path.replace(QStringLiteral("{model}"), encodedModel);
+        fullUrl = baseUrl + path;
     }
 
-    QString path = config.path.trimmed();
-    if (path.isEmpty())
+    QUrl url(fullUrl);
+    if (stream)
     {
-        path = QStringLiteral("/v1beta/models/{model}:generateContent");
+        QUrlQuery query(url);
+        if (!query.hasQueryItem(QStringLiteral("alt")))
+        {
+            query.addQueryItem(QStringLiteral("alt"), QStringLiteral("sse"));
+        }
+        url.setQuery(query);
     }
 
-    path = ensureLeadingSlash(path);
-    if (baseUrl.endsWith(QStringLiteral("/v1beta"), Qt::CaseInsensitive)
-        && path.startsWith(QStringLiteral("/v1beta/"), Qt::CaseInsensitive))
-    {
-        baseUrl.chop(7);
-    }
-    else if (baseUrl.endsWith(QStringLiteral("/v1"), Qt::CaseInsensitive)
-        && (path.startsWith(QStringLiteral("/v1/"), Qt::CaseInsensitive)
-            || path.startsWith(QStringLiteral("/v1beta/"), Qt::CaseInsensitive)))
-    {
-        baseUrl.chop(3);
-    }
-
-    if (path.contains(QStringLiteral(":streamGenerateContent"), Qt::CaseInsensitive))
-    {
-        path.replace(QStringLiteral(":streamGenerateContent"), QStringLiteral(":generateContent"), Qt::CaseInsensitive);
-    }
-
-    path.replace(QStringLiteral("{model}"), encodedModel);
-    return QUrl(baseUrl + path);
+    return url;
 }
 
-QJsonObject buildOpenAIResponsesPayload(const ChatRequest &request, const AIConfig &config)
+QJsonObject buildOpenAIResponsesPayload(const ChatRequest &request, const AIConfig &config, bool stream)
 {
     QStringList instructions;
     QJsonArray input;
     for (const ChatMessage &message : request.messages)
     {
         const QString content = message.content.trimmed();
-        if (content.isEmpty())
+        const bool hasImages = MultimodalMessageCodec::hasImageAttachments(message);
+        if (content.isEmpty() && !hasImages)
         {
             continue;
         }
 
         if (message.role == QStringLiteral("system"))
         {
-            instructions.append(content);
+            if (!content.isEmpty())
+            {
+                instructions.append(content);
+            }
             continue;
         }
 
@@ -634,7 +1312,14 @@ QJsonObject buildOpenAIResponsesPayload(const ChatRequest &request, const AIConf
     payload.insert(QStringLiteral("tools"), tools);
     payload.insert(QStringLiteral("tool_choice"), QStringLiteral("auto"));
     payload.insert(QStringLiteral("include"), include);
-    payload.insert(QStringLiteral("temperature"), config.temperature);
+    if (stream)
+    {
+        payload.insert(QStringLiteral("stream"), true);
+    }
+    if (MultimodalMessageCodec::modelSupportsSamplingTemperature(config.model))
+    {
+        payload.insert(QStringLiteral("temperature"), config.temperature);
+    }
     payload.insert(QStringLiteral("max_output_tokens"), config.maxTokens);
     if (!instructions.isEmpty())
     {
@@ -643,18 +1328,18 @@ QJsonObject buildOpenAIResponsesPayload(const ChatRequest &request, const AIConf
     return payload;
 }
 
-QJsonObject buildOpenAIChatSearchPayload(const ChatRequest &request, const AIConfig &config)
+QJsonObject buildOpenAIChatSearchPayload(const ChatRequest &request, const AIConfig &config, bool stream)
 {
     QJsonObject payload;
     payload.insert(QStringLiteral("model"), config.model);
     payload.insert(QStringLiteral("messages"), openAIChatMessagesArray(request));
     payload.insert(QStringLiteral("web_search_options"), QJsonObject());
-    payload.insert(QStringLiteral("stream"), false);
+    payload.insert(QStringLiteral("stream"), stream);
     payload.insert(QStringLiteral("max_tokens"), config.maxTokens);
     return payload;
 }
 
-QJsonObject buildDeepSeekWebToolsPayload(const ChatRequest &request, const AIConfig &config)
+QJsonObject buildDeepSeekWebToolsPayload(const ChatRequest &request, const AIConfig &config, bool stream)
 {
     QJsonArray tools;
     QJsonObject searchTool;
@@ -666,7 +1351,7 @@ QJsonObject buildDeepSeekWebToolsPayload(const ChatRequest &request, const AICon
     payload.insert(QStringLiteral("model"), config.model);
     payload.insert(QStringLiteral("messages"), openAIChatMessagesArray(request));
     payload.insert(QStringLiteral("tools"), tools);
-    payload.insert(QStringLiteral("stream"), false);
+    payload.insert(QStringLiteral("stream"), stream);
     payload.insert(QStringLiteral("temperature"), config.temperature);
     payload.insert(QStringLiteral("max_tokens"), config.maxTokens);
     return payload;
@@ -680,19 +1365,26 @@ QJsonObject buildGeminiGroundingPayload(const ChatRequest &request, const AIConf
     for (const ChatMessage &message : request.messages)
     {
         const QString content = message.content.trimmed();
-        if (content.isEmpty())
+        const bool hasImages = MultimodalMessageCodec::hasImageAttachments(message);
+        if (content.isEmpty() && !hasImages)
         {
             continue;
         }
 
         if (message.role == QStringLiteral("system"))
         {
-            systemParts.append(content);
+            if (!content.isEmpty())
+            {
+                systemParts.append(content);
+            }
             continue;
         }
 
-        QJsonArray parts;
-        parts.append(textPart(content));
+        const QJsonArray parts = MultimodalMessageCodec::buildGeminiParts(message);
+        if (parts.isEmpty())
+        {
+            continue;
+        }
 
         QJsonObject item;
         item.insert(QStringLiteral("role"), geminiRole(message.role));
@@ -735,66 +1427,7 @@ WebChatResponse parseOpenAIResponsesBody(const QByteArray &body, int httpStatus,
         return errorResponse;
     }
 
-    QString content = root.value(QStringLiteral("output_text")).toString();
-    const bool hasTopLevelOutputText = !content.trimmed().isEmpty();
-    QString collectedOutputText;
-    QVector<WebCitation> citations;
-    QSet<QString> seenUrls;
-    bool usedWeb = false;
-
-    const QJsonArray output = root.value(QStringLiteral("output")).toArray();
-    for (const QJsonValue &outputValue : output)
-    {
-        if (!outputValue.isObject())
-        {
-            continue;
-        }
-
-        const QJsonObject outputItem = outputValue.toObject();
-        const QString type = outputItem.value(QStringLiteral("type")).toString();
-        if (type.contains(QStringLiteral("web_search"), Qt::CaseInsensitive))
-        {
-            usedWeb = true;
-            collectSourceObjectsRecursive(outputItem, &citations, &seenUrls, QStringLiteral("OpenAI Web Search"));
-        }
-
-        const bool collectTextFromItem = type.isEmpty()
-            || type.compare(QStringLiteral("message"), Qt::CaseInsensitive) == 0;
-        const QJsonArray contentItems = outputItem.value(QStringLiteral("content")).toArray();
-        for (const QJsonValue &contentValue : contentItems)
-        {
-            if (!contentValue.isObject())
-            {
-                continue;
-            }
-
-            const QJsonObject contentItem = contentValue.toObject();
-            const QString contentType = contentItem.value(QStringLiteral("type")).toString();
-            const QString text = contentItem.value(QStringLiteral("text")).toString();
-            if (collectTextFromItem
-                && !hasTopLevelOutputText
-                && !isThinkingContentType(contentType)
-                && !text.isEmpty())
-            {
-                collectedOutputText += text;
-            }
-            collectOpenAIAnnotations(contentItem.value(QStringLiteral("annotations")).toArray(), &citations, &seenUrls);
-        }
-    }
-
-    if (!hasTopLevelOutputText)
-    {
-        content = collectedOutputText;
-    }
-    content = stripLeadingThinkBlocks(content);
-
-    usedWeb = usedWeb || !citations.isEmpty();
-    if (content.trimmed().isEmpty())
-    {
-        return {false, usedWeb, {}, QStringLiteral("联网响应内容为空。"), citations, httpStatus};
-    }
-
-    return {true, usedWeb, content, {}, citations, httpStatus};
+    return parseOpenAIResponsesObject(root, httpStatus);
 }
 
 WebChatResponse parseOpenAIChatSearchBody(const QByteArray &body, int httpStatus, QString *jsonParseError)
@@ -812,7 +1445,8 @@ WebChatResponse parseOpenAIChatSearchBody(const QByteArray &body, int httpStatus
         return {false, false, {}, QStringLiteral("联网响应没有候选结果。"), {}, httpStatus};
     }
 
-    const QJsonObject message = choices.first().toObject().value(QStringLiteral("message")).toObject();
+    const QJsonObject choice = choices.first().toObject();
+    const QJsonObject message = choice.value(QStringLiteral("message")).toObject();
     const QString content = extractMessageText(message);
     QVector<WebCitation> citations;
     QSet<QString> seenUrls;
@@ -828,7 +1462,10 @@ WebChatResponse parseOpenAIChatSearchBody(const QByteArray &body, int httpStatus
     const bool usedWeb = !citations.isEmpty();
     if (content.trimmed().isEmpty())
     {
-        return {false, usedWeb, {}, QStringLiteral("联网响应内容为空。"), citations, httpStatus};
+        const QString errorMsg = choice.value(QStringLiteral("finish_reason")).toString().trimmed() == QStringLiteral("length")
+            ? maxTokensExhaustedMessage()
+            : QStringLiteral("联网响应内容为空。");
+        return {false, usedWeb, {}, errorMsg, citations, httpStatus};
     }
 
     return {true, usedWeb, content, {}, citations, httpStatus};
@@ -849,7 +1486,8 @@ WebChatResponse parseDeepSeekWebToolsBody(const QByteArray &body, int httpStatus
         return {false, false, {}, QStringLiteral("DeepSeek 联网响应没有候选结果。"), {}, httpStatus};
     }
 
-    const QJsonObject message = choices.first().toObject().value(QStringLiteral("message")).toObject();
+    const QJsonObject choice = choices.first().toObject();
+    const QJsonObject message = choice.value(QStringLiteral("message")).toObject();
     const QString content = extractMessageText(message);
     QVector<WebCitation> citations;
     QSet<QString> seenUrls;
@@ -881,7 +1519,10 @@ WebChatResponse parseDeepSeekWebToolsBody(const QByteArray &body, int httpStatus
     usedWeb = usedWeb || !citations.isEmpty();
     if (content.trimmed().isEmpty())
     {
-        return {false, usedWeb, {}, QStringLiteral("DeepSeek 联网响应内容为空。"), citations, httpStatus};
+        const QString errorMsg = choice.value(QStringLiteral("finish_reason")).toString().trimmed() == QStringLiteral("length")
+            ? maxTokensExhaustedMessage()
+            : QStringLiteral("DeepSeek 联网响应内容为空。");
+        return {false, usedWeb, {}, errorMsg, citations, httpStatus};
     }
 
     return {true, usedWeb, content, {}, citations, httpStatus};
@@ -896,10 +1537,19 @@ WebChatResponse parseGeminiGroundingBody(const QByteArray &body, int httpStatus,
         return errorResponse;
     }
 
+    const QString blockReason = root.value(QStringLiteral("promptFeedback"))
+        .toObject()
+        .value(QStringLiteral("blockReason"))
+        .toString()
+        .trimmed();
+
     const QJsonArray candidates = root.value(QStringLiteral("candidates")).toArray();
     if (candidates.isEmpty() || !candidates.first().isObject())
     {
-        return {false, false, {}, QStringLiteral("Gemini 联网响应没有候选结果。"), {}, httpStatus};
+        const QString errorMsg = !blockReason.isEmpty()
+            ? QStringLiteral("Gemini 联网请求被安全策略拦截（%1）。").arg(blockReason)
+            : QStringLiteral("Gemini 联网响应没有候选结果。");
+        return {false, false, {}, errorMsg, {}, httpStatus};
     }
 
     const QJsonObject candidate = candidates.first().toObject();
@@ -908,17 +1558,24 @@ WebChatResponse parseGeminiGroundingBody(const QByteArray &body, int httpStatus,
     QSet<QString> seenUrls;
     collectGeminiGroundingCitations(candidate, &citations, &seenUrls);
 
-    const QJsonObject grounding = candidate.value(QStringLiteral("groundingMetadata")).toObject();
-    const bool hasGroundingEvidence =
-        !grounding.value(QStringLiteral("webSearchQueries")).toArray().isEmpty()
-        || !grounding.value(QStringLiteral("groundingChunks")).toArray().isEmpty()
-        || !grounding.value(QStringLiteral("groundingSupports")).toArray().isEmpty()
-        || !grounding.value(QStringLiteral("searchEntryPoint")).toObject().isEmpty();
-    const bool usedWeb = hasGroundingEvidence || !citations.isEmpty();
+    const bool usedWeb = hasGeminiGroundingEvidence(candidate) || !citations.isEmpty();
 
     if (content.trimmed().isEmpty())
     {
-        return {false, usedWeb, {}, QStringLiteral("Gemini 联网响应内容为空。"), citations, httpStatus};
+        QString errorMsg;
+        if (!blockReason.isEmpty())
+        {
+            errorMsg = QStringLiteral("Gemini 联网请求被安全策略拦截（%1）。").arg(blockReason);
+        }
+        else if (candidate.value(QStringLiteral("finishReason")).toString().trimmed() == QStringLiteral("MAX_TOKENS"))
+        {
+            errorMsg = maxTokensExhaustedMessage();
+        }
+        else
+        {
+            errorMsg = QStringLiteral("Gemini 联网响应内容为空。");
+        }
+        return {false, usedWeb, {}, errorMsg, citations, httpStatus};
     }
 
     return {true, usedWeb, content, {}, citations, httpStatus};

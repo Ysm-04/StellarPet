@@ -8,6 +8,10 @@
 inline constexpr int AgentStatusProtocolVersion = 1;
 inline constexpr int AgentStatusMaxPacketBytes = 16 * 1024;
 inline constexpr int AgentStatusDefaultTtlSec = 180;
+inline constexpr int AgentStatusTurnStartTtlSec = 75;
+inline constexpr int AgentStatusAntigravityThinkTtlSec = 60;
+inline constexpr int AgentStatusPausedTtlSec = 300;
+inline constexpr int AgentStatusNeedsInputTtlSec = 600;
 inline constexpr int AgentStatusMinTtlSec = 10;
 inline constexpr int AgentStatusMaxTtlSec = 3600;
 inline constexpr int AgentStatusDoneRetentionSec = 25;
@@ -21,16 +25,17 @@ inline constexpr qint64 AgentRecentRetentionMs = 10 * 60 * 1000;
 
 inline QString defaultAgentStatusPipeName()
 {
-    return QStringLiteral("QtDesktopPet.AgentStatus.v1");
+    return QStringLiteral("StellarPet.AgentStatus.v1");
 }
 
 enum class AgentState
 {
     Idle = 0,
     Done = 1,
-    Working = 2,
-    Error = 3,
-    NeedsInput = 4,
+    Paused = 2,
+    Working = 3,
+    Error = 4,
+    NeedsInput = 5,
 };
 
 struct AgentActivity
@@ -59,6 +64,9 @@ struct AgentStatusEvent
     QString eventKind; // session_start, turn_start, tool, turn_end, turn_pause, session_end, attention
     QString eventId;
     AgentActivity activity;
+    QVector<quint32> hostPids;
+    bool hasExplicitTtl = false;
+    bool ignored = false;
 };
 
 struct AgentSessionSnapshot
@@ -79,6 +87,11 @@ struct AgentSessionSnapshot
     bool interrupted = false;
     QVector<AgentActivity> activities;
     QStringList recentEventIds;
+    bool awaitingUserReply = false;
+    QVector<quint32> hostPids;
+    qint64 turnStartedAtMs = 0;
+    qint64 turnFinishedAtMs = 0;
+    int turnToolCount = 0;
 };
 
 struct AgentArbitrationResult

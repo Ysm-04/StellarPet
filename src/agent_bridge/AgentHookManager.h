@@ -7,6 +7,7 @@ enum class AgentHookTarget
 {
     Codex = 0,
     Antigravity = 1,
+    Dsh = 2,
 };
 
 enum class AgentHookInstallState
@@ -25,6 +26,9 @@ struct AgentHookStatus
     QString targetDir;
     QString configPath;
     QString configuredBridgePath;
+    QString configuredPluginPath;
+    QStringList detectedProfiles;
+    QStringList targetConfigPaths;
     QString detail;
 };
 
@@ -41,8 +45,17 @@ class AgentHookManager
 public:
     static QString targetDisplayName(AgentHookTarget target);
     static QString defaultBridgeExecutablePath(const QString &appDirOverride = QString());
+    static QString defaultDshPluginScriptPath(const QString &bridgeExeOrAppDir = QString());
+    static QString buildDshPluginFileUrl(const QString &pluginScriptPath);
     static QString resolveCodexDirectory(
         const QString &codexHomeEnvValue,
+        const QString &homeDirOverride = QString());
+    static QString resolveDshRootDirectory(
+        const QString &dshHomeEnvValue,
+        const QString &homeDirOverride = QString());
+    static QStringList discoverDshProfiles(const QString &homeDirOverride = QString());
+    static QString resolveDshConfigPathForProfile(
+        const QString &profileName,
         const QString &homeDirOverride = QString());
     static QString resolveTargetDirectory(AgentHookTarget target, const QString &homeDirOverride = QString());
     static QString resolveConfigPath(AgentHookTarget target, const QString &homeDirOverride = QString());
@@ -58,6 +71,12 @@ public:
     static AgentHookOperationResult installOrUpdate(
         AgentHookTarget target,
         const QString &bridgeExePath,
+        const QString &homeDirOverride = QString());
+
+    static AgentHookOperationResult installOrUpdateDsh(
+        const QString &bridgeExePath,
+        const QStringList &targetProfiles = QStringList(),
+        const QString &pluginScriptPathOverride = QString(),
         const QString &homeDirOverride = QString());
 
     static AgentHookOperationResult uninstall(

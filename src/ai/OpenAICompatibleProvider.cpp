@@ -1,6 +1,7 @@
 #include "OpenAICompatibleProvider.h"
 
 #include "AIDiagnostics.h"
+#include "MultimodalMessageCodec.h"
 #include "../util/Logger.h"
 
 #include <QJsonArray>
@@ -12,6 +13,58 @@
 #include <QUrl>
 
 #include <utility>
+
+namespace
+{
+bool isThinkingBlockType(const QString &type)
+{
+    return type.contains(QStringLiteral("reasoning"), Qt::CaseInsensitive)
+        || type.contains(QStringLiteral("thinking"), Qt::CaseInsensitive)
+        || type.compare(QStringLiteral("thought"), Qt::CaseInsensitive) == 0
+        || type.compare(QStringLiteral("summary_text"), Qt::CaseInsensitive) == 0
+        || type.compare(QStringLiteral("refusal"), Qt::CaseInsensitive) == 0;
+}
+
+QString extractChatMessageContent(const QJsonObject &messageObj)
+{
+    const QJsonValue contentValue = messageObj.value(QStringLiteral("content"));
+    if (contentValue.isString())
+    {
+        return contentValue.toString();
+    }
+    if (!contentValue.isArray())
+    {
+        return {};
+    }
+
+    QString result;
+    const QJsonArray parts = contentValue.toArray();
+    for (const QJsonValue &partValue : parts)
+    {
+        if (partValue.isString())
+        {
+            result += partValue.toString();
+            continue;
+        }
+        if (!partValue.isObject())
+        {
+            continue;
+        }
+        const QJsonObject partObj = partValue.toObject();
+        const QString partType = partObj.value(QStringLiteral("type")).toString();
+        if (partObj.value(QStringLiteral("thought")).toBool(false) || isThinkingBlockType(partType))
+        {
+            continue;
+        }
+        const QString text = partObj.value(QStringLiteral("text")).toString();
+        if (!text.isEmpty())
+        {
+            result += text;
+        }
+    }
+    return result;
+}
+}
 
 OpenAICompatibleProvider::OpenAICompatibleProvider(const AIConfig &config)
     : m_config(config)
@@ -91,9 +144,12 @@ void OpenAICompatibleProvider::sendChatRequestInternal(
     m_streamCallback = std::move(streamCallback);
     m_streaming = stream;
     m_streamDone = false;
+    m_sawSseData = false;
+    m_thinkFilter.reset();
     m_streamBuffer.clear();
     m_streamRawBody.clear();
     m_streamedContent.clear();
+    m_streamFinishReason.clear();
 
     const QUrl url = requestUrl();
     QNetworkRequest networkRequest(url);
@@ -190,9 +246,14 @@ QJsonObject OpenAICompatibleProvider::buildPayload(const ChatRequest &request, b
     QJsonArray messages;
     for (const ChatMessage &message : request.messages)
     {
+        if (message.content.trimmed().isEmpty() && !MultimodalMessageCodec::hasImageAttachments(message))
+        {
+            continue;
+        }
+
         QJsonObject item;
         item.insert(QStringLiteral("role"), message.role);
-        item.insert(QStringLiteral("content"), message.content);
+        item.insert(QStringLiteral("content"), MultimodalMessageCodec::buildOpenAIChatContent(message));
         messages.append(item);
     }
 
@@ -200,7 +261,10 @@ QJsonObject OpenAICompatibleProvider::buildPayload(const ChatRequest &request, b
     payload.insert(QStringLiteral("model"), m_config.model);
     payload.insert(QStringLiteral("messages"), messages);
     payload.insert(QStringLiteral("stream"), stream);
-    payload.insert(QStringLiteral("temperature"), m_config.temperature);
+    if (MultimodalMessageCodec::modelSupportsSamplingTemperature(m_config.model))
+    {
+        payload.insert(QStringLiteral("temperature"), m_config.temperature);
+    }
     payload.insert(QStringLiteral("max_tokens"), m_config.maxTokens);
     return payload;
 }
@@ -242,6 +306,12 @@ void OpenAICompatibleProvider::handleStreamReadyRead()
     }
 
     const QByteArray chunk = m_currentReply->readAll();
+    if (chunk.isEmpty())
+    {
+        return;
+    }
+
+    m_timeoutTimer.start(m_config.timeoutMs);
     m_streamRawBody.append(chunk);
     m_streamBuffer.append(chunk);
     processStreamBuffer();
@@ -280,6 +350,7 @@ void OpenAICompatibleProvider::processStreamBuffer()
 
 bool OpenAICompatibleProvider::handleStreamPayload(const QByteArray &payload)
 {
+    m_sawSseData = true;
     if (payload == "[DONE]")
     {
         m_streamDone = true;
@@ -312,8 +383,20 @@ bool OpenAICompatibleProvider::handleStreamPayload(const QByteArray &payload)
     }
 
     const QJsonObject choice = choices.first().toObject();
+    const QString finishReason = choice.value(QStringLiteral("finish_reason")).toString().trimmed();
+    if (!finishReason.isEmpty())
+    {
+        m_streamFinishReason = finishReason;
+    }
+
     const QJsonObject delta = choice.value(QStringLiteral("delta")).toObject();
-    const QString content = delta.value(QStringLiteral("content")).toString();
+    const QString rawContent = extractChatMessageContent(delta);
+    if (rawContent.isEmpty())
+    {
+        return true;
+    }
+
+    const QString content = m_thinkFilter.feed(rawContent);
     if (content.isEmpty())
     {
         return true;
@@ -362,6 +445,16 @@ ChatResponse OpenAICompatibleProvider::parseResponse(QNetworkReply *reply, const
     }
 
     const QJsonObject root = document.object();
+    if (AIDiagnostics::hasErrorPayload(root))
+    {
+        const QString bodyError = AIDiagnostics::errorMessageFromBody(body);
+        Logger::warning(QStringLiteral("AI response returned error: %1 httpStatus=%2 bodySummary=\"%3\"")
+            .arg(AIDiagnostics::diagnosticContext(m_config, reply->request().url()))
+            .arg(httpStatus)
+            .arg(AIDiagnostics::responseBodySummary(body)));
+        return {false, {}, bodyError.isEmpty() ? QStringLiteral("AI response returned an error.") : bodyError, httpStatus};
+    }
+
     const QJsonArray choices = root.value(QStringLiteral("choices")).toArray();
     if (choices.isEmpty() || !choices.first().isObject())
     {
@@ -374,8 +467,8 @@ ChatResponse OpenAICompatibleProvider::parseResponse(QNetworkReply *reply, const
 
     const QJsonObject choice = choices.first().toObject();
     const QJsonObject message = choice.value(QStringLiteral("message")).toObject();
-    const QString content = message.value(QStringLiteral("content")).toString();
-    if (content.isEmpty())
+    const QString content = MultimodalMessageCodec::stripLeadingThinkBlocks(extractChatMessageContent(message));
+    if (content.trimmed().isEmpty())
     {
         const QString finishReason = choice.value(QStringLiteral("finish_reason")).toString().trimmed();
         Logger::warning(QStringLiteral("AI response content is empty: %1 httpStatus=%2 bodySummary=\"%3\"")
@@ -387,7 +480,7 @@ ChatResponse OpenAICompatibleProvider::parseResponse(QNetworkReply *reply, const
             return {
                 false,
                 {},
-                QStringLiteral("AI response reached the token limit before producing content. Increase Max Tokens."),
+                QStringLiteral("AI 思考耗尽了当前最大输出长度（Max Tokens），未生成正文。请在「设置 → AI 配置」中调大 Max Tokens（建议 8192）。"),
                 httpStatus,
             };
         }
@@ -403,7 +496,7 @@ ChatResponse OpenAICompatibleProvider::parseResponse(QNetworkReply *reply, const
     return {true, content, {}, httpStatus};
 }
 
-ChatResponse OpenAICompatibleProvider::finishStreamingResponse(QNetworkReply *reply, const QByteArray &body) const
+ChatResponse OpenAICompatibleProvider::finishStreamingResponse(QNetworkReply *reply, const QByteArray &body)
 {
     const int httpStatus = reply->attribute(QNetworkRequest::HttpStatusCodeAttribute).toInt();
     const QByteArray diagnosticBody = m_streamedContent.isEmpty()
@@ -428,14 +521,44 @@ ChatResponse OpenAICompatibleProvider::finishStreamingResponse(QNetworkReply *re
         return {false, {}, reply->errorString(), httpStatus};
     }
 
-    if (m_streamedContent.isEmpty())
+    if (!m_sawSseData && m_streamedContent.isEmpty() && !m_streamRawBody.trimmed().isEmpty())
     {
-        Logger::warning(QStringLiteral("AI streaming response content is empty: %1 httpStatus=%2 streamDone=%3 residualBytes=%4 bodySummary=\"%5\"")
+        const ChatResponse fallback = parseResponse(reply, m_streamRawBody);
+        if (fallback.success && !fallback.content.isEmpty() && m_streamCallback)
+        {
+            m_streamCallback(fallback.content);
+        }
+        return fallback;
+    }
+
+    const QString tail = m_thinkFilter.flush();
+    if (!tail.isEmpty())
+    {
+        m_streamedContent += tail;
+        if (m_streamCallback)
+        {
+            m_streamCallback(tail);
+        }
+    }
+
+    if (m_streamedContent.trimmed().isEmpty())
+    {
+        Logger::warning(QStringLiteral("AI streaming response content is empty: %1 httpStatus=%2 streamDone=%3 finishReason=\"%4\" residualBytes=%5 bodySummary=\"%6\"")
             .arg(AIDiagnostics::diagnosticContext(m_config, reply->request().url()))
             .arg(httpStatus)
             .arg(m_streamDone ? QStringLiteral("true") : QStringLiteral("false"))
+            .arg(m_streamFinishReason)
             .arg(QString::number(m_streamBuffer.size()))
             .arg(AIDiagnostics::responseBodySummary(diagnosticBody)));
+        if (m_streamFinishReason == QStringLiteral("length"))
+        {
+            return {
+                false,
+                {},
+                QStringLiteral("AI 思考耗尽了当前最大输出长度（Max Tokens），未生成正文。请在「设置 → AI 配置」中调大 Max Tokens（建议 8192）。"),
+                httpStatus,
+            };
+        }
         return {false, {}, QStringLiteral("AI streaming response content is empty."), httpStatus};
     }
 
@@ -493,9 +616,12 @@ void OpenAICompatibleProvider::clearReply()
     }
 
     m_streamCallback = nullptr;
+    m_thinkFilter.reset();
     m_streamBuffer.clear();
     m_streamRawBody.clear();
     m_streamedContent.clear();
+    m_streamFinishReason.clear();
     m_streaming = false;
     m_streamDone = false;
+    m_sawSseData = false;
 }

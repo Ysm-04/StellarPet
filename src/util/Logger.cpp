@@ -8,7 +8,7 @@
 
 namespace
 {
-const QString LogFileName = QStringLiteral("QtDesktopPet.log");
+const QString LogFileName = QStringLiteral("StellarPet.log");
 constexpr qint64 MaxLogFileSize = 2 * 1024 * 1024;
 constexpr int MaxRotatedLogFiles = 3;
 }

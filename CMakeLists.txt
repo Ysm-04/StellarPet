@@ -1,6 +1,6 @@
 cmake_minimum_required(VERSION 3.20)
 
-project(QtDesktopPet VERSION 0.3.1 LANGUAGES CXX)
+project(StellarPet VERSION 0.4.0 LANGUAGES CXX)
 
 # Some Chinese MSVC/CMake combinations misdecode the detected /showIncludes
 # prefix. Ninja then misses header dependencies and can mix incompatible ABIs.
@@ -19,7 +19,7 @@ set(CMAKE_AUTOMOC OFF)
 
 find_package(Qt6 REQUIRED COMPONENTS Widgets Network Multimedia)
 
-qt_add_executable(QtDesktopPet
+qt_add_executable(StellarPet
     main.cpp
     src/agent_bridge/AgentHookManager.h
     src/agent_bridge/AgentHookManager.cpp
@@ -30,6 +30,8 @@ qt_add_executable(QtDesktopPet
     src/agent_bridge/AgentStatusServer.h
     src/agent_bridge/AgentStatusServer.cpp
     src/agent_bridge/AgentStatusTypes.h
+    src/agent_bridge/AgentWindowActivator.h
+    src/agent_bridge/AgentWindowActivator.cpp
     src/ai/AIDiagnostics.h
     src/ai/AIDiagnostics.cpp
     src/ai/AIProviderFactory.h
@@ -49,6 +51,8 @@ qt_add_executable(QtDesktopPet
     src/ai/LongTermMemoryStore.h
     src/ai/LongTermMemoryStore.cpp
     src/ai/LongTermMemoryTypes.h
+    src/ai/MultimodalMessageCodec.h
+    src/ai/MultimodalMessageCodec.cpp
     src/ai/GoogleGeminiProvider.h
     src/ai/GoogleGeminiProvider.cpp
     src/ai/OpenAICompatibleProvider.h
@@ -92,6 +96,8 @@ qt_add_executable(QtDesktopPet
     src/config/AppConfig.h
     src/config/ConfigManager.h
     src/config/ConfigManager.cpp
+    src/config/LegacyDataMigrator.h
+    src/config/LegacyDataMigrator.cpp
     src/config/SecretStore.h
     src/config/SecretStore.cpp
     src/notification/NotificationDispatcher.h
@@ -112,8 +118,16 @@ qt_add_executable(QtDesktopPet
     src/reminder/ReminderTypes.cpp
     src/state/PetStateMachine.h
     src/state/PetStateMachine.cpp
+    src/system/DesktopShortcutController.h
+    src/system/DesktopShortcutController.cpp
     src/system/StartupManager.h
     src/system/StartupManager.cpp
+    src/vision/ScreenCaptureController.h
+    src/vision/ScreenCaptureController.cpp
+    src/vision/ScreenCaptureOverlay.h
+    src/vision/ScreenCaptureOverlay.cpp
+    src/vision/VisionAttachmentHelper.h
+    src/vision/VisionAttachmentHelper.cpp
     src/tray/TrayController.h
     src/tray/TrayController.cpp
     src/ui/AgentStatusBar.h
@@ -164,19 +178,19 @@ qt_add_executable(QtDesktopPet
     src/web/WebStore.cpp
 )
 
-target_compile_definitions(QtDesktopPet
+target_compile_definitions(StellarPet
     PRIVATE
         PET_SOURCE_DIR="${CMAKE_CURRENT_SOURCE_DIR}"
 )
 
-target_link_libraries(QtDesktopPet
+target_link_libraries(StellarPet
     PRIVATE
         Qt6::Multimedia
         Qt6::Network
         Qt6::Widgets
 )
 
-set_target_properties(QtDesktopPet PROPERTIES
+set_target_properties(StellarPet PROPERTIES
     WIN32_EXECUTABLE TRUE
 )
 set(PET_WEBP_RUNTIME_DIR "${CMAKE_CURRENT_SOURCE_DIR}/build/webp-runtime/bundle" CACHE PATH
@@ -187,10 +201,10 @@ if (WIN32 AND NOT EXISTS "${_pet_effective_webp_dir}/qwebp.dll"
     set(_pet_effective_webp_dir "${CMAKE_CURRENT_SOURCE_DIR}/build/b3-webp-deps/bundle")
 endif()
 if (WIN32 AND EXISTS "${_pet_effective_webp_dir}/qwebp.dll")
-    add_custom_command(TARGET QtDesktopPet POST_BUILD
-        COMMAND "${CMAKE_COMMAND}" -E make_directory "$<TARGET_FILE_DIR:QtDesktopPet>/imageformats"
+    add_custom_command(TARGET StellarPet POST_BUILD
+        COMMAND "${CMAKE_COMMAND}" -E make_directory "$<TARGET_FILE_DIR:StellarPet>/imageformats"
         COMMAND "${CMAKE_COMMAND}" -E copy_if_different "${_pet_effective_webp_dir}/qwebp.dll"
-            "$<TARGET_FILE_DIR:QtDesktopPet>/imageformats/qwebp.dll"
+            "$<TARGET_FILE_DIR:StellarPet>/imageformats/qwebp.dll"
         VERBATIM
     )
 endif()
@@ -200,38 +214,76 @@ if (WIN32)
         PROPERTIES
             INCLUDE_DIRECTORIES "${CMAKE_CURRENT_SOURCE_DIR}/resources/icons"
     )
-    target_sources(QtDesktopPet PRIVATE resources/icons/app_icon.rc)
-    target_compile_definitions(QtDesktopPet PRIVATE WIN32_LEAN_AND_MEAN NOMINMAX)
-    target_link_libraries(QtDesktopPet PRIVATE Crypt32)
+    target_sources(StellarPet PRIVATE resources/icons/app_icon.rc)
+    add_custom_command(TARGET StellarPet POST_BUILD
+        COMMAND "${CMAKE_COMMAND}" -E make_directory "$<TARGET_FILE_DIR:StellarPet>/examples/agent_bridge"
+        COMMAND "${CMAKE_COMMAND}" -E copy_if_different
+            "${CMAKE_CURRENT_SOURCE_DIR}/examples/agent_bridge/dsh-cordis-plugin.js"
+            "$<TARGET_FILE_DIR:StellarPet>/examples/agent_bridge/dsh-cordis-plugin.js"
+        COMMENT "Syncing DSH Cordis plugin beside StellarPet"
+        VERBATIM
+    )
+    target_compile_definitions(StellarPet PRIVATE WIN32_LEAN_AND_MEAN NOMINMAX)
+    target_link_libraries(StellarPet PRIVATE Crypt32 Shell32 User32)
 endif()
 
-qt_add_executable(QtDesktopPetBridge
+qt_add_executable(StellarPetBridge
     src/agent_bridge/BridgeMain.cpp
     src/agent_bridge/AgentStatusCodec.h
     src/agent_bridge/AgentStatusCodec.cpp
     src/agent_bridge/AgentStatusTypes.h
 )
 
-target_link_libraries(QtDesktopPetBridge
+target_link_libraries(StellarPetBridge
     PRIVATE
         Qt6::Core
         Qt6::Network
 )
 
-set_target_properties(QtDesktopPetBridge PROPERTIES
+set_target_properties(StellarPetBridge PROPERTIES
     WIN32_EXECUTABLE FALSE
 )
 
 if (WIN32)
-    target_compile_definitions(QtDesktopPetBridge PRIVATE WIN32_LEAN_AND_MEAN NOMINMAX)
+    target_compile_definitions(StellarPetBridge PRIVATE WIN32_LEAN_AND_MEAN NOMINMAX)
     # Codex MSIX child processes cannot rely on PATH to locate the Qt runtime.
-    add_custom_command(TARGET QtDesktopPetBridge POST_BUILD
+    add_custom_command(TARGET StellarPetBridge POST_BUILD
         COMMAND "${CMAKE_COMMAND}" -E copy_if_different
             "$<TARGET_FILE:Qt6::Core>"
             "$<TARGET_FILE:Qt6::Network>"
-            "$<TARGET_FILE_DIR:QtDesktopPetBridge>"
-        COMMENT "Deploying Qt runtime beside QtDesktopPetBridge"
+            "$<TARGET_FILE_DIR:StellarPetBridge>"
+        COMMAND "${CMAKE_COMMAND}" -E make_directory "$<TARGET_FILE_DIR:StellarPetBridge>/examples/agent_bridge"
+        COMMAND "${CMAKE_COMMAND}" -E copy_if_different
+            "${CMAKE_CURRENT_SOURCE_DIR}/examples/agent_bridge/dsh-cordis-plugin.js"
+            "$<TARGET_FILE_DIR:StellarPetBridge>/examples/agent_bridge/dsh-cordis-plugin.js"
+        COMMENT "Deploying Qt runtime and DSH plugin beside StellarPetBridge"
         VERBATIM
+    )
+    add_custom_command(
+        OUTPUT "${CMAKE_CURRENT_BINARY_DIR}/dsh-cordis-plugin.sync.stamp"
+        COMMAND "${CMAKE_COMMAND}" -E make_directory "$<TARGET_FILE_DIR:StellarPet>/examples/agent_bridge"
+        COMMAND "${CMAKE_COMMAND}" -E copy_if_different
+            "${CMAKE_CURRENT_SOURCE_DIR}/examples/agent_bridge/dsh-cordis-plugin.js"
+            "$<TARGET_FILE_DIR:StellarPet>/examples/agent_bridge/dsh-cordis-plugin.js"
+        COMMAND "${CMAKE_COMMAND}" -E touch "${CMAKE_CURRENT_BINARY_DIR}/dsh-cordis-plugin.sync.stamp"
+        DEPENDS "${CMAKE_CURRENT_SOURCE_DIR}/examples/agent_bridge/dsh-cordis-plugin.js"
+        COMMENT "Syncing DSH Cordis plugin on script changes"
+        VERBATIM
+    )
+    add_custom_target(StellarPetSyncDshPlugin
+        DEPENDS "${CMAKE_CURRENT_BINARY_DIR}/dsh-cordis-plugin.sync.stamp"
+    )
+    add_dependencies(StellarPet StellarPetSyncDshPlugin)
+    add_dependencies(StellarPetBridge StellarPetSyncDshPlugin)
+
+    # Because Qt6Core.dll sits in the build directory alongside StellarPet.exe,
+    # generate a dev-only qt.conf pointing back to the Qt kit prefix so local/IDE
+    # launches still find platforms/qwindows.dll, styles, tls, imageformats, and multimedia.
+    get_filename_component(_pet_qt_kit_prefix "${Qt6_DIR}/../../.." ABSOLUTE)
+    file(TO_CMAKE_PATH "${_pet_qt_kit_prefix}" _pet_qt_kit_prefix_slash)
+    file(GENERATE
+        OUTPUT "$<TARGET_FILE_DIR:StellarPet>/qt.conf"
+        CONTENT "[Paths]\nPrefix = ${_pet_qt_kit_prefix_slash}\n"
     )
 endif()
 
@@ -251,22 +303,23 @@ if(PET_BUILD_CHARACTER_STUDIO)
         src/character/WebpAnimationBackend.cpp
         src/config/ConfigManager.cpp
         src/config/AIConfig.cpp
+        src/system/DesktopShortcutController.cpp
         src/util/ResourcePaths.cpp
         src/util/Logger.cpp)
     target_compile_definitions(PetCharacterAuthorCore PRIVATE PET_SOURCE_DIR="${CMAKE_CURRENT_SOURCE_DIR}")
     target_link_libraries(PetCharacterAuthorCore PUBLIC Qt6::Widgets Qt6::Multimedia)
-    qt_add_executable(QtDesktopPetCharacterTool tools/author/CharacterToolMain.cpp)
-    target_link_libraries(QtDesktopPetCharacterTool PRIVATE PetCharacterAuthorCore)
-    set_target_properties(QtDesktopPetCharacterTool PROPERTIES WIN32_EXECUTABLE FALSE)
-    qt_add_executable(QtDesktopPetCharacterStudio tools/author/CharacterStudioMain.cpp)
-    target_link_libraries(QtDesktopPetCharacterStudio PRIVATE PetCharacterAuthorCore)
-    set_target_properties(QtDesktopPetCharacterStudio PROPERTIES WIN32_EXECUTABLE TRUE)
+    qt_add_executable(StellarPetCharacterTool tools/author/CharacterToolMain.cpp)
+    target_link_libraries(StellarPetCharacterTool PRIVATE PetCharacterAuthorCore)
+    set_target_properties(StellarPetCharacterTool PROPERTIES WIN32_EXECUTABLE FALSE)
+    qt_add_executable(StellarPetCharacterStudio tools/author/CharacterStudioMain.cpp)
+    target_link_libraries(StellarPetCharacterStudio PRIVATE PetCharacterAuthorCore)
+    set_target_properties(StellarPetCharacterStudio PROPERTIES WIN32_EXECUTABLE TRUE)
     option(PET_BUILD_AUTHOR_QA "Build isolated author GUI test entry" OFF)
     if(PET_BUILD_AUTHOR_QA)
-        qt_add_executable(QtDesktopPetCharacterStudioTests tools/author/CharacterStudioMain.cpp)
-        target_compile_definitions(QtDesktopPetCharacterStudioTests PRIVATE PET_CHARACTER_STUDIO_QA WIN32_LEAN_AND_MEAN NOMINMAX)
-        target_link_libraries(QtDesktopPetCharacterStudioTests PRIVATE PetCharacterAuthorCore Psapi Setupapi)
-        set_target_properties(QtDesktopPetCharacterStudioTests PROPERTIES WIN32_EXECUTABLE FALSE)
+        qt_add_executable(StellarPetCharacterStudioTests tools/author/CharacterStudioMain.cpp)
+        target_compile_definitions(StellarPetCharacterStudioTests PRIVATE PET_CHARACTER_STUDIO_QA WIN32_LEAN_AND_MEAN NOMINMAX)
+        target_link_libraries(StellarPetCharacterStudioTests PRIVATE PetCharacterAuthorCore Psapi Setupapi)
+        set_target_properties(StellarPetCharacterStudioTests PROPERTIES WIN32_EXECUTABLE FALSE)
     endif()
 endif()
 
@@ -274,7 +327,7 @@ endif()
 if(WIN32)
     configure_file(resources/icons/app_version.rc.in "${CMAKE_CURRENT_BINARY_DIR}/app_version.rc" @ONLY)
 endif()
-foreach(pet_target QtDesktopPet QtDesktopPetBridge QtDesktopPetCharacterTool QtDesktopPetCharacterStudio QtDesktopPetCharacterStudioTests)
+foreach(pet_target StellarPet StellarPetBridge StellarPetCharacterTool StellarPetCharacterStudio StellarPetCharacterStudioTests)
     if(TARGET ${pet_target})
         target_compile_definitions(${pet_target} PRIVATE PET_VERSION="${PROJECT_VERSION}")
         if(WIN32)

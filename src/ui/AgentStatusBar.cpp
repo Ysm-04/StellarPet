@@ -2,6 +2,7 @@
 #include "../agent_bridge/AgentStatusCodec.h"
 
 #include <QApplication>
+#include <QEvent>
 #include <QFont>
 #include <QGridLayout>
 #include <QGuiApplication>
@@ -9,6 +10,7 @@
 #include <QHBoxLayout>
 #include <QLabel>
 #include <QMenu>
+#include <QMouseEvent>
 #include <QPushButton>
 #include <QScreen>
 #include <QScrollBar>
@@ -21,6 +23,7 @@ namespace
 {
 constexpr int AnchorSpacingPx = 8;
 constexpr int MaxVisibleCapsules = 4;
+constexpr int CapsuleSingleClickDelayMs = 190;
 constexpr int RowKeyRole = Qt::UserRole;
 constexpr int SessionKeyRole = Qt::UserRole + 1;
 constexpr int MoreRole = Qt::UserRole + 2;
@@ -32,21 +35,45 @@ QString stateColor(AgentState state)
     case AgentState::NeedsInput: return QStringLiteral("#996215");
     case AgentState::Error: return QStringLiteral("#b54c4c");
     case AgentState::Working: return QStringLiteral("#3768ad");
+    case AgentState::Paused: return QStringLiteral("#52647c");
     case AgentState::Done: return QStringLiteral("#367b64");
     default: return QStringLiteral("#788497");
     }
+}
+bool isPureThinkingSession(const AgentSessionSnapshot &session)
+{
+    return !session.stale
+        && session.state == AgentState::Working
+        && session.activities.isEmpty()
+        && !session.summary.contains(QStringLiteral("压缩"));
 }
 QString stateText(const AgentSessionSnapshot &session)
 {
     if (session.stale) return QStringLiteral("待同步");
     switch (session.state)
     {
-    case AgentState::Working: return QStringLiteral("进行中");
+    case AgentState::Working: return isPureThinkingSession(session) ? QStringLiteral("思考中") : QStringLiteral("进行中");
+    case AgentState::Paused: return QStringLiteral("已暂停");
     case AgentState::NeedsInput: return QStringLiteral("待你确认");
     case AgentState::Error: return QStringLiteral("遇到问题");
     case AgentState::Done: return QStringLiteral("本轮完成");
     default: return QStringLiteral("已结束");
     }
+}
+QString formatDurationBrief(qint64 durationMs)
+{
+    if (durationMs < 0) return {};
+    const qint64 secs = durationMs / 1000;
+    if (secs < 60) return QStringLiteral("%1s").arg(secs);
+    if (secs < 3600)
+    {
+        return QStringLiteral("%1m%2s")
+            .arg(secs / 60)
+            .arg(secs % 60, 2, 10, QLatin1Char('0'));
+    }
+    return QStringLiteral("%1h%2m")
+        .arg(secs / 3600)
+        .arg((secs % 3600) / 60, 2, 10, QLatin1Char('0'));
 }
 QString phaseText(const QString &phase)
 {
@@ -62,6 +89,11 @@ QString kindText(const QString &kind)
     if (kind == QStringLiteral("read")) return QStringLiteral("读取");
     if (kind == QStringLiteral("edit")) return QStringLiteral("修改");
     if (kind == QStringLiteral("search")) return QStringLiteral("搜索");
+    if (kind == QStringLiteral("web")) return QStringLiteral("联网");
+    if (kind == QStringLiteral("subagent")) return QStringLiteral("子代理");
+    if (kind == QStringLiteral("compact")) return QStringLiteral("压缩");
+    if (kind == QStringLiteral("plan")) return QStringLiteral("规划");
+    if (kind == QStringLiteral("mcp")) return QStringLiteral("MCP");
     return QStringLiteral("工具");
 }
 QString ageText(qint64 updated, qint64 now)
@@ -174,10 +206,98 @@ AgentStatusBar::AgentStatusBar(QWidget *parent)
         if (!item) return;
         const QString key = item->data(0, SessionKeyRole).toString();
         if (key.isEmpty()) return;
+
+        const bool isStandbyRow = key.startsWith(QStringLiteral("standby:"));
+        const QString standbySource = isStandbyRow ? key.mid(8) : QString();
+        bool canPause = false;
+        QString sourceLabel = isStandbyRow
+            ? AgentStatusCodec::sourceDisplayLabel(standbySource)
+            : QStringLiteral("Agent");
+        if (!isStandbyRow)
+        {
+            for (const AgentSessionSnapshot &session : m_sessions)
+            {
+                if (session.sessionKey == key)
+                {
+                    canPause = !session.stale && session.state == AgentState::Working;
+                    sourceLabel = AgentStatusCodec::sourceDisplayLabel(session.source);
+                    break;
+                }
+            }
+        }
+
         QMenu menu(m_tree);
-        auto *hideAction = menu.addAction(QStringLiteral("隐藏此对话（不会停止任务）"));
-        if (menu.exec(m_tree->viewport()->mapToGlobal(position)) == hideAction && m_dismissSessionCallback)
+        QAction *activateAction = menu.addAction(
+            isStandbyRow
+                ? QStringLiteral("唤起/打开 %1 窗口").arg(sourceLabel)
+                : QStringLiteral("切回 %1 窗口").arg(sourceLabel));
+        QAction *captureAction = menu.addAction(
+            isStandbyRow
+                ? QStringLiteral("框选截图并发送给 %1").arg(sourceLabel)
+                : QStringLiteral("框选截图并切回 %1").arg(sourceLabel));
+        QAction *pauseAction = nullptr;
+        if (canPause)
+        {
+            menu.addSeparator();
+            pauseAction = menu.addAction(QStringLiteral("标记为已暂停（手动归位）"));
+        }
+        QAction *hideAction = nullptr;
+        if (!isStandbyRow)
+        {
+            menu.addSeparator();
+            hideAction = menu.addAction(QStringLiteral("隐藏此对话（不会停止任务）"));
+        }
+
+        QAction *chosen = menu.exec(m_tree->viewport()->mapToGlobal(position));
+        if (chosen == activateAction)
+        {
+            m_detailPopup->hide();
+            if (isStandbyRow && m_activateSourceCallback)
+            {
+                m_activateSourceCallback(standbySource);
+            }
+            else if (!isStandbyRow && m_activateSessionCallback)
+            {
+                m_activateSessionCallback(key);
+            }
+        }
+        else if (chosen == captureAction)
+        {
+            m_detailPopup->hide();
+            if (isStandbyRow && m_captureForSourceCallback)
+            {
+                m_captureForSourceCallback(standbySource);
+            }
+            else if (!isStandbyRow && m_captureForSessionCallback)
+            {
+                m_captureForSessionCallback(key);
+            }
+        }
+        else if (pauseAction != nullptr && chosen == pauseAction && m_pauseSessionCallback)
+        {
+            m_pauseSessionCallback(key);
+        }
+        else if (hideAction != nullptr && chosen == hideAction && m_dismissSessionCallback)
+        {
             m_dismissSessionCallback(key);
+        }
+    });
+    connect(m_tree, &QTreeWidget::itemDoubleClicked, this, [this](QTreeWidgetItem *item, int) {
+        if (!item || item->data(0, MoreRole).toBool()) return;
+        const QString key = item->data(0, SessionKeyRole).toString();
+        if (key.isEmpty()) return;
+        if (key.startsWith(QStringLiteral("standby:")))
+        {
+            if (m_activateSourceCallback)
+            {
+                m_detailPopup->hide();
+                m_activateSourceCallback(key.mid(8));
+            }
+            return;
+        }
+        if (!m_activateSessionCallback) return;
+        m_detailPopup->hide();
+        m_activateSessionCallback(key);
     });
     connect(m_tree, &QTreeWidget::itemClicked, this, [this](QTreeWidgetItem *item, int) {
         if (!item->data(0, MoreRole).toBool()) return;
@@ -188,7 +308,7 @@ AgentStatusBar::AgentStatusBar(QWidget *parent)
     });
     layout->addWidget(m_tree, 1);
     auto *footer = new QHBoxLayout;
-    auto *hint = new QLabel(QStringLiteral("右键隐藏对话 · 记录仅存本次运行"), m_detailPopup.get());
+    auto *hint = new QLabel(QStringLiteral("双击对话切回窗口 · 右键可截图切回或隐藏"), m_detailPopup.get());
     hint->setStyleSheet(QStringLiteral("color: #788497;"));
     footer->addWidget(hint, 1);
     auto *completedButton = new QPushButton(QStringLiteral("清除已结束"), m_detailPopup.get());
@@ -198,18 +318,114 @@ AgentStatusBar::AgentStatusBar(QWidget *parent)
     connect(clearButton, &QPushButton::clicked, this, [this] { if (m_clearAllCallback) m_clearAllCallback(); });
     footer->addWidget(clearButton);
     layout->addLayout(footer);
+
+    m_pendingCapsuleClickTimer.setSingleShot(true);
+    connect(&m_pendingCapsuleClickTimer, &QTimer::timeout, this, [this]() {
+        const QString source = m_pendingCapsuleSource;
+        m_pendingCapsuleSource.clear();
+        if (!source.isEmpty())
+        {
+            toggleDetailPopup(source);
+        }
+    });
 }
 
 AgentStatusBar::~AgentStatusBar() { hideAll(); }
 void AgentStatusBar::setDismissSessionCallback(std::function<void(const QString &)> callback) { m_dismissSessionCallback = std::move(callback); }
+void AgentStatusBar::setPauseSessionCallback(std::function<void(const QString &)> callback) { m_pauseSessionCallback = std::move(callback); }
+void AgentStatusBar::setActivateSessionCallback(std::function<void(const QString &)> callback) { m_activateSessionCallback = std::move(callback); }
+void AgentStatusBar::setActivateSourceCallback(std::function<void(const QString &)> callback) { m_activateSourceCallback = std::move(callback); }
+void AgentStatusBar::setCaptureForSessionCallback(std::function<void(const QString &)> callback) { m_captureForSessionCallback = std::move(callback); }
+void AgentStatusBar::setCaptureForSourceCallback(std::function<void(const QString &)> callback) { m_captureForSourceCallback = std::move(callback); }
 void AgentStatusBar::setClearAllCallback(std::function<void()> callback) { m_clearAllCallback = std::move(callback); }
 void AgentStatusBar::setClearCompletedCallback(std::function<void()> callback) { m_clearCompletedCallback = std::move(callback); }
+void AgentStatusBar::setTogglePinCallback(std::function<void(bool)> callback) { m_togglePinCallback = std::move(callback); }
+
+void AgentStatusBar::setPinnedSources(const QStringList &sources, bool pinned)
+{
+    QStringList normalized;
+    for (const QString &src : sources)
+    {
+        const QString s = AgentStatusCodec::normalizeSource(src);
+        if (!s.isEmpty() && !normalized.contains(s))
+        {
+            normalized.append(s);
+        }
+    }
+    m_pinnedSources = normalized;
+    m_pinned = pinned;
+
+    const bool hasContent = !m_sessions.isEmpty() || (m_pinned && !m_pinnedSources.isEmpty());
+    if (!hasContent)
+    {
+        hideAll();
+        return;
+    }
+
+    rebuildCapsules();
+    if (m_detailPopup->isVisible())
+    {
+        rebuildDetailPopup(m_lastNowMs);
+        updateDetailPopupPosition();
+    }
+    updatePosition();
+    if (!isVisible())
+    {
+        show();
+    }
+}
+
+bool AgentStatusBar::eventFilter(QObject *watched, QEvent *event)
+{
+    if (event != nullptr
+        && (event->type() == QEvent::MouseButtonDblClick || event->type() == QEvent::MouseButtonRelease))
+    {
+        auto *mouseEvent = static_cast<QMouseEvent *>(event);
+        if (mouseEvent->button() == Qt::LeftButton)
+        {
+            for (auto it = m_capsules.constBegin(); it != m_capsules.constEnd(); ++it)
+            {
+                if (it.value() == watched && it.key() != QStringLiteral("more"))
+                {
+                    const QString source = it.key();
+                    if (event->type() == QEvent::MouseButtonRelease)
+                    {
+                        if (m_suppressedClickSource == source)
+                        {
+                            m_suppressedClickSource.clear();
+                            return true;
+                        }
+                        break;
+                    }
+
+                    m_pendingCapsuleClickTimer.stop();
+                    m_pendingCapsuleSource.clear();
+                    m_suppressedClickSource = source;
+                    QTimer::singleShot(300, this, [this, source]() {
+                        if (m_suppressedClickSource == source)
+                        {
+                            m_suppressedClickSource.clear();
+                        }
+                    });
+                    hideDetailPopup();
+                    if (m_activateSourceCallback)
+                    {
+                        m_activateSourceCallback(source);
+                    }
+                    return true;
+                }
+            }
+        }
+    }
+    return QWidget::eventFilter(watched, event);
+}
 
 void AgentStatusBar::setSessions(const QVector<AgentSessionSnapshot> &sessions, qint64 nowMs)
 {
     m_sessions = sessions;
     m_lastNowMs = nowMs;
-    if (m_sessions.isEmpty()) { hideAll(); return; }
+    const bool hasContent = !m_sessions.isEmpty() || (m_pinned && !m_pinnedSources.isEmpty());
+    if (!hasContent) { hideAll(); return; }
     rebuildCapsules();
     if (m_detailPopup->isVisible()) { rebuildDetailPopup(nowMs); updateDetailPopupPosition(); }
     updatePosition();
@@ -221,14 +437,56 @@ void AgentStatusBar::updateAnchorRect(const QRect &rect)
     if (isVisible()) updatePosition();
     if (m_detailPopup->isVisible()) updateDetailPopupPosition();
 }
+void AgentStatusBar::hideDetailPopup()
+{
+    m_pendingCapsuleClickTimer.stop();
+    m_pendingCapsuleSource.clear();
+    if (m_detailPopup)
+    {
+        m_detailPopup->hide();
+    }
+}
 void AgentStatusBar::hideAll()
 {
-    m_detailPopup->hide();
+    hideDetailPopup();
     hide();
+}
+void AgentStatusBar::handleCapsuleLeftClicked(const QString &source)
+{
+    if (m_suppressedClickSource == source)
+    {
+        m_suppressedClickSource.clear();
+        return;
+    }
+
+    if (m_pendingCapsuleClickTimer.isActive() && m_pendingCapsuleSource == source)
+    {
+        m_pendingCapsuleClickTimer.stop();
+        m_pendingCapsuleSource.clear();
+        hideDetailPopup();
+        if (m_activateSourceCallback)
+        {
+            m_activateSourceCallback(source);
+        }
+        return;
+    }
+
+    m_pendingCapsuleSource = source;
+    m_pendingCapsuleClickTimer.start(CapsuleSingleClickDelayMs);
 }
 void AgentStatusBar::rebuildCapsules()
 {
-    const auto groups = grouped(m_sessions);
+    auto groups = grouped(m_sessions);
+    if (m_pinned)
+    {
+        for (const QString &pinnedSource : m_pinnedSources)
+        {
+            if (!groups.contains(pinnedSource))
+            {
+                groups.insert(pinnedSource, {});
+            }
+        }
+    }
     const QStringList sources = orderedSources(groups);
     QSet<QString> wanted;
     int row = 0, column = 0, rowWidth = 0;
@@ -243,7 +501,66 @@ void AgentStatusBar::rebuildCapsules()
             button->setObjectName(QStringLiteral("AgentCapsule_") + source);
             button->setFocusPolicy(Qt::NoFocus);
             button->setCursor(Qt::PointingHandCursor);
-            connect(button, &QPushButton::clicked, this, [this, source] { toggleDetailPopup(source); });
+            if (source == QStringLiteral("more"))
+            {
+                connect(button, &QPushButton::clicked, this, [this, source] { toggleDetailPopup(source); });
+            }
+            else
+            {
+                connect(button, &QPushButton::clicked, this, [this, source] { handleCapsuleLeftClicked(source); });
+                button->installEventFilter(this);
+                button->setContextMenuPolicy(Qt::CustomContextMenu);
+                connect(button, &QPushButton::customContextMenuRequested, this, [this, source, button](const QPoint &pos) {
+                    m_pendingCapsuleClickTimer.stop();
+                    m_pendingCapsuleSource.clear();
+                    const QString display = AgentStatusCodec::sourceDisplayLabel(source);
+                    const auto groups = grouped(m_sessions);
+                    const auto groupSessions = groups.value(source);
+                    const AgentSessionSnapshot topSession = groupSessions.isEmpty()
+                        ? AgentSessionSnapshot()
+                        : primary(groupSessions, m_lastNowMs);
+
+                    QMenu menu(button);
+                    QAction *activateAction = menu.addAction(
+                        groupSessions.isEmpty()
+                            ? QStringLiteral("唤起/打开 %1 窗口").arg(display)
+                            : QStringLiteral("切回 %1 窗口").arg(display));
+                    QAction *captureAction = menu.addAction(
+                        groupSessions.isEmpty()
+                            ? QStringLiteral("框选截图并发送给 %1").arg(display)
+                            : QStringLiteral("框选截图并切回 %1").arg(display));
+                    QAction *pauseAction = nullptr;
+                    if (!groupSessions.isEmpty() && !topSession.stale && topSession.state == AgentState::Working)
+                    {
+                        menu.addSeparator();
+                        pauseAction = menu.addAction(QStringLiteral("标记当前对话为已暂停"));
+                    }
+                    menu.addSeparator();
+                    QAction *pinAction = menu.addAction(QStringLiteral("常驻显示已接入胶囊"));
+                    pinAction->setCheckable(true);
+                    pinAction->setChecked(m_pinned);
+
+                    QAction *chosen = menu.exec(button->mapToGlobal(pos));
+                    if (chosen == activateAction && m_activateSourceCallback)
+                    {
+                        if (m_detailPopup) m_detailPopup->hide();
+                        m_activateSourceCallback(source);
+                    }
+                    else if (chosen == captureAction && m_captureForSourceCallback)
+                    {
+                        if (m_detailPopup) m_detailPopup->hide();
+                        m_captureForSourceCallback(source);
+                    }
+                    else if (pauseAction != nullptr && chosen == pauseAction && m_pauseSessionCallback)
+                    {
+                        m_pauseSessionCallback(topSession.sessionKey);
+                    }
+                    else if (chosen == pinAction && m_togglePinCallback)
+                    {
+                        m_togglePinCallback(pinAction->isChecked());
+                    }
+                });
+            }
             m_capsules.insert(source, button);
         }
         button->setText(label);
@@ -262,27 +579,59 @@ void AgentStatusBar::rebuildCapsules()
     {
         const QString source = sources[i];
         const auto sessions = groups.value(source);
+        if (sessions.isEmpty())
+        {
+            const QString displayLabel = AgentStatusCodec::sourceDisplayLabel(source);
+            place(
+                source,
+                QStringLiteral("○ %1 · 待命").arg(displayLabel),
+                QStringLiteral("%1 · 待命（常驻）\n单击查看详情 · 双击直接唤起窗口 · 右键可截图发送")
+                    .arg(displayLabel),
+                AgentState::Idle);
+            continue;
+        }
         const auto selected = primary(sessions, m_lastNowMs);
         int active = 0;
         for (const auto &session : sessions)
-            if (!session.stale && session.state != AgentState::Done && session.state != AgentState::Idle) ++active;
+            if (!session.stale
+                && session.state != AgentState::Done
+                && session.state != AgentState::Idle
+                && session.state != AgentState::Paused) ++active;
         const QString badge = active > 1 ? QStringLiteral("  %1").arg(active) : QString();
         place(source, QStringLiteral("● %1 · %2%3").arg(AgentStatusCodec::sourceDisplayLabel(source), stateText(selected), badge),
-            QStringLiteral("%1 · %2 个对话\n点击查看全部 Agent、对话与活动记录")
+            QStringLiteral("%1 · %2 个对话\n单击查看详情 · 双击直接切回窗口 · 右键可截图切回")
                 .arg(AgentStatusCodec::sourceDisplayLabel(source)).arg(sessions.size()),
             selected.stale ? AgentState::Idle : selected.state);
     }
     if (sources.size() > MaxVisibleCapsules)
         place(QStringLiteral("more"), QStringLiteral("+%1").arg(sources.size() - MaxVisibleCapsules), QStringLiteral("查看全部 Agent"), AgentState::Idle);
     for (const QString &key : m_capsules.keys())
-        if (!wanted.contains(key)) { delete m_capsules.take(key); }
+        if (!wanted.contains(key))
+        {
+            if (m_pendingCapsuleSource == key)
+            {
+                m_pendingCapsuleClickTimer.stop();
+                m_pendingCapsuleSource.clear();
+            }
+            delete m_capsules.take(key);
+        }
 }
 
 void AgentStatusBar::rebuildDetailPopup(qint64 nowMs)
 {
     const int scrollPosition = m_tree->verticalScrollBar()->value();
     m_tree->setUpdatesEnabled(false);
-    const auto groups = grouped(m_sessions);
+    auto groups = grouped(m_sessions);
+    if (m_pinned)
+    {
+        for (const QString &pinnedSource : m_pinnedSources)
+        {
+            if (!groups.contains(pinnedSource))
+            {
+                groups.insert(pinnedSource, {});
+            }
+        }
+    }
     const auto sources = orderedSources(groups);
     QSet<QString> wanted;
     auto row = [&](const QString &key, QTreeWidgetItem *parent) {
@@ -298,8 +647,11 @@ void AgentStatusBar::rebuildDetailPopup(qint64 nowMs)
     };
     int liveCount = 0;
     for (const auto &session : m_sessions)
-        if (!session.stale && session.state != AgentState::Done && session.state != AgentState::Idle) ++liveCount;
-    m_countLabel->setText(QStringLiteral("%1 个 Agent · %2 个活动对话 · %3 个最近对话")
+        if (!session.stale
+            && session.state != AgentState::Done
+            && session.state != AgentState::Idle
+            && session.state != AgentState::Paused) ++liveCount;
+    m_countLabel->setText(QStringLiteral("%1 个 Agent · %2 个活动对话 · %3 个最近/已停对话")
         .arg(groups.size()).arg(liveCount).arg(m_sessions.size() - liveCount));
     int sourceIndex = 0;
     for (const QString &source : sources)
@@ -314,10 +666,22 @@ void AgentStatusBar::rebuildDetailPopup(qint64 nowMs)
         }
         ++sourceIndex;
         group->setText(0, AgentStatusCodec::sourceDisplayLabel(source));
-        group->setText(1, QStringLiteral("%1 个对话").arg(groups.value(source).size()));
+        auto sessions = groups.value(source);
+        group->setText(1, sessions.isEmpty() ? QStringLiteral("待命") : QStringLiteral("%1 个对话").arg(sessions.size()));
         QFont bold = font(); bold.setWeight(QFont::DemiBold); group->setFont(0, bold);
         if (newSource) group->setExpanded(true);
-        auto sessions = groups.value(source);
+        if (sessions.isEmpty())
+        {
+            const QString standbyRowKey = QStringLiteral("standby:") + source;
+            auto *standbyRow = row(standbyRowKey, group);
+            standbyRow->setData(0, SessionKeyRole, standbyRowKey);
+            standbyRow->setText(0, QStringLiteral("暂无本次运行记录（双击可直接唤起客户端）"));
+            standbyRow->setToolTip(0, QStringLiteral("双击直接唤起/启动 %1 · 右键可框选截图发送").arg(AgentStatusCodec::sourceDisplayLabel(source)));
+            standbyRow->setText(1, QStringLiteral("待命"));
+            standbyRow->setForeground(1, QColor(stateColor(AgentState::Idle)));
+            standbyRow->setText(2, QStringLiteral("-"));
+            continue;
+        }
         std::sort(sessions.begin(), sessions.end(), [](const auto &a, const auto &b) {
             if (a.updatedAtMs != b.updatedAtMs) return a.updatedAtMs > b.updatedAtMs;
             return a.sessionKey < b.sessionKey;
@@ -332,8 +696,30 @@ void AgentStatusBar::rebuildDetailPopup(qint64 nowMs)
             QString title = session.title;
             if (title.isEmpty()) title = session.workspace.isEmpty() ? QStringLiteral("对话") : session.workspace;
             title += session.sessionId.isEmpty() ? QStringLiteral(" · 未识别对话") : QStringLiteral(" · %1").arg(session.sessionId.right(6));
-            conversation->setText(0, title);
-            conversation->setToolTip(0, title + QLatin1Char('\n') + session.summary);
+
+            QStringList metrics;
+            const int stepCount = qMax(session.turnToolCount, static_cast<int>(session.activities.size()));
+            if (stepCount > 0)
+            {
+                metrics.append(QStringLiteral("%1 步").arg(stepCount));
+            }
+            if (session.turnStartedAtMs > 0)
+            {
+                const qint64 endMs = (session.turnFinishedAtMs >= session.turnStartedAtMs)
+                    ? session.turnFinishedAtMs
+                    : nowMs;
+                const QString durationText = formatDurationBrief(endMs - session.turnStartedAtMs);
+                if (!durationText.isEmpty())
+                {
+                    metrics.append(durationText);
+                }
+            }
+            const QString displayTitle = metrics.isEmpty()
+                ? title
+                : QStringLiteral("%1  (%2)").arg(title, metrics.join(QStringLiteral(" · ")));
+
+            conversation->setText(0, displayTitle);
+            conversation->setToolTip(0, displayTitle + QLatin1Char('\n') + session.summary + QStringLiteral("\n双击直接切回窗口 · 右键更多操作"));
             conversation->setText(1, stateText(session));
             conversation->setForeground(1, QColor(stateColor(session.stale ? AgentState::Idle : session.state)));
             conversation->setText(2, ageText(session.updatedAtMs, nowMs));
@@ -342,6 +728,26 @@ void AgentStatusBar::rebuildDetailPopup(qint64 nowMs)
             const bool all = m_showAllActivities.contains(session.sessionKey);
             const int start = all ? 0 : qMax(0, session.activities.size() - 5);
             int activityIndex = 0;
+            if (isPureThinkingSession(session))
+            {
+                const QString thinkingKey = sessionRowKey + QStringLiteral("/thinking");
+                auto *item = row(thinkingKey, conversation);
+                if (conversation->indexOfChild(item) != activityIndex)
+                {
+                    conversation->takeChild(conversation->indexOfChild(item));
+                    conversation->insertChild(activityIndex, item);
+                }
+                ++activityIndex;
+                const QString thinkSummary = session.summary.isEmpty()
+                    ? QStringLiteral("正在思考")
+                    : session.summary;
+                item->setData(0, SessionKeyRole, session.sessionKey);
+                item->setText(0, QStringLiteral("思考 · ") + thinkSummary);
+                item->setToolTip(0, thinkSummary);
+                item->setText(1, QStringLiteral("思考中"));
+                item->setForeground(1, QColor(stateColor(AgentState::Working)));
+                item->setText(2, ageText(session.updatedAtMs, nowMs));
+            }
             for (int i = start; i < session.activities.size(); ++i)
             {
                 const auto &activity = session.activities[i];
@@ -394,7 +800,7 @@ void AgentStatusBar::rebuildDetailPopup(qint64 nowMs)
 
 void AgentStatusBar::toggleDetailPopup(const QString &source)
 {
-    if (m_sessions.isEmpty()) return;
+    if (m_sessions.isEmpty() && (!m_pinned || m_pinnedSources.isEmpty())) return;
     if (m_detailPopup->isVisible() && m_selectedSource == source) { m_detailPopup->hide(); return; }
     m_selectedSource = source;
     rebuildDetailPopup(m_lastNowMs);

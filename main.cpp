@@ -15,6 +15,8 @@
 #include "src/character/AlphaVideoBackend.h"
 
 #include "src/config/ConfigManager.h"
+#include "src/config/LegacyDataMigrator.h"
+#include "src/system/StartupManager.h"
 #include "src/tray/TrayController.h"
 #include "src/ui/PetWindow.h"
 #include "src/util/Logger.h"
@@ -22,7 +24,7 @@
 
 namespace
 {
-const QString SingleInstanceServerName = QStringLiteral("Make.QtDesktopPet.SingleInstance");
+const QString SingleInstanceServerName = QStringLiteral("Make.StellarPet.SingleInstance");
 const QByteArray ActivateMessage("activate\n");
 constexpr int SingleInstanceConnectTimeoutMs = 500;
 constexpr int SingleInstanceWriteTimeoutMs = 500;
@@ -51,7 +53,7 @@ int main(int argc, char *argv[])
     app.setApplicationVersion(QStringLiteral(PET_VERSION));
     if (app.arguments().contains(QStringLiteral("--version")))
     {
-        QTextStream(stdout) << "QtDesktopPet " << app.applicationVersion() << Qt::endl;
+        QTextStream(stdout) << "StellarPet " << app.applicationVersion() << Qt::endl;
         return 0;
     }
     // Read-only release self-check, before single-instance activation or personal configuration.
@@ -99,13 +101,17 @@ int main(int argc, char *argv[])
         QTextStream(stdout) << (valid ? QStringLiteral("WEBP_RUNTIME_PASS") : error) << Qt::endl;
         return valid ? 0 : 2;
     }
-    QApplication::setApplicationName("QtDesktopPet");
-    QApplication::setOrganizationName("QtDesktopPet");
+    QApplication::setApplicationName(QStringLiteral("StellarPet"));
+    QApplication::setOrganizationName(QStringLiteral("StellarPet"));
+    QApplication::setApplicationDisplayName(QStringLiteral("StellarPet"));
 
     if (notifyRunningInstance())
     {
         return 0;
     }
+
+    const LegacyMigrationResult legacyMigration = LegacyDataMigrator::migrateFromQtDesktopPetIfNeeded();
+    StartupManager::migrateLegacyStartupEntryIfNeeded();
 
     const QIcon appIcon(ResourcePaths::appIconPath());
     if (!appIcon.isNull())
@@ -114,6 +120,16 @@ int main(int argc, char *argv[])
     }
 
     Logger::info(QStringLiteral("Application started."));
+    if (legacyMigration.migrated)
+    {
+        Logger::info(QStringLiteral("Migrated legacy QtDesktopPet user data: configs=%1, assets=%2.")
+            .arg(legacyMigration.copiedConfigFiles)
+            .arg(legacyMigration.copiedAssetFiles));
+    }
+    if (!legacyMigration.errorMessage.isEmpty())
+    {
+        Logger::warning(QStringLiteral("Legacy data migration warning: ") + legacyMigration.errorMessage);
+    }
 
     QLocalServer singleInstanceServer;
     QLocalServer::removeServer(SingleInstanceServerName);

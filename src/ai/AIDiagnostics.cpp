@@ -50,8 +50,18 @@ bool isSensitiveName(const QString &name)
         || lowerName == QStringLiteral("contents");
 }
 
-QJsonValue sanitizedJsonValue(const QJsonValue &value, const QString &keyName = {})
+QJsonValue sanitizedJsonValue(
+    const QJsonValue &value,
+    const QString &keyName = {},
+    const QString &parentKeyName = {})
 {
+    if (parentKeyName.compare(QStringLiteral("error"), Qt::CaseInsensitive) == 0
+        && keyName.compare(QStringLiteral("message"), Qt::CaseInsensitive) == 0
+        && value.isString())
+    {
+        return AIDiagnostics::safeTextSummary(value.toString());
+    }
+
     if (!keyName.isEmpty() && isSensitiveName(keyName))
     {
         return QStringLiteral("<redacted>");
@@ -63,7 +73,7 @@ QJsonValue sanitizedJsonValue(const QJsonValue &value, const QString &keyName = 
         const QJsonObject object = value.toObject();
         for (auto iterator = object.constBegin(); iterator != object.constEnd(); ++iterator)
         {
-            sanitized.insert(iterator.key(), sanitizedJsonValue(iterator.value(), iterator.key()));
+            sanitized.insert(iterator.key(), sanitizedJsonValue(iterator.value(), iterator.key(), keyName));
         }
         return sanitized;
     }
@@ -74,7 +84,7 @@ QJsonValue sanitizedJsonValue(const QJsonValue &value, const QString &keyName = 
         const QJsonArray array = value.toArray();
         for (const QJsonValue &item : array)
         {
-            sanitized.append(sanitizedJsonValue(item));
+            sanitized.append(sanitizedJsonValue(item, {}, keyName));
         }
         return sanitized;
     }
@@ -85,6 +95,103 @@ QJsonValue sanitizedJsonValue(const QJsonValue &value, const QString &keyName = 
     }
 
     return value;
+}
+
+bool hasNonEmptyErrorValue(const QJsonValue &errorValue)
+{
+    if (errorValue.isNull() || errorValue.isUndefined())
+    {
+        return false;
+    }
+    if (errorValue.isBool())
+    {
+        return errorValue.toBool();
+    }
+    if (errorValue.isDouble())
+    {
+        return errorValue.toDouble() != 0.0;
+    }
+    if (errorValue.isString())
+    {
+        return !errorValue.toString().trimmed().isEmpty();
+    }
+    if (errorValue.isObject())
+    {
+        return !errorValue.toObject().isEmpty();
+    }
+    if (errorValue.isArray())
+    {
+        return !errorValue.toArray().isEmpty();
+    }
+
+    return true;
+}
+
+void appendErrorValueDetails(const QJsonValue &errorValue, QStringList *details)
+{
+    if (details == nullptr)
+    {
+        return;
+    }
+
+    if (errorValue.isObject())
+    {
+        const QJsonObject error = errorValue.toObject();
+        const QString message = error.value(QStringLiteral("message")).toString().trimmed();
+        const QJsonValue codeValue = error.value(QStringLiteral("code"));
+        const QString code = codeValue.isString()
+            ? codeValue.toString().trimmed()
+            : (codeValue.isDouble() ? QString::number(codeValue.toInt()) : QString());
+        const QString type = error.value(QStringLiteral("type")).toString().trimmed();
+        const QString status = error.value(QStringLiteral("status")).toString().trimmed();
+
+        if (!message.isEmpty())
+        {
+            const QString summary = AIDiagnostics::safeTextSummary(message);
+            if (!details->contains(summary))
+            {
+                details->append(summary);
+            }
+        }
+        if (!code.isEmpty())
+        {
+            const QString codeDetail = QStringLiteral("code=") + code;
+            if (!details->contains(codeDetail))
+            {
+                details->append(codeDetail);
+            }
+        }
+        if (!type.isEmpty() && type != code)
+        {
+            const QString typeDetail = QStringLiteral("type=") + type;
+            if (!details->contains(typeDetail))
+            {
+                details->append(typeDetail);
+            }
+        }
+        if (!status.isEmpty() && status != code && status != type)
+        {
+            const QString statusDetail = QStringLiteral("status=") + status;
+            if (!details->contains(statusDetail))
+            {
+                details->append(statusDetail);
+            }
+        }
+        return;
+    }
+
+    if (errorValue.isString())
+    {
+        const QString error = errorValue.toString().trimmed();
+        if (!error.isEmpty())
+        {
+            const QString summary = AIDiagnostics::safeTextSummary(error);
+            if (!details->contains(summary))
+            {
+                details->append(summary);
+            }
+        }
+    }
 }
 
 QString sanitizedUrlString(QUrl url)
@@ -144,38 +251,13 @@ QString diagnosticContext(const AIConfig &config, const QUrl &url)
 
 bool hasErrorPayload(const QJsonObject &root)
 {
-    if (!root.contains(QStringLiteral("error")))
+    if (hasNonEmptyErrorValue(root.value(QStringLiteral("error"))))
     {
-        return false;
+        return true;
     }
 
-    const QJsonValue errorValue = root.value(QStringLiteral("error"));
-    if (errorValue.isNull() || errorValue.isUndefined())
-    {
-        return false;
-    }
-    if (errorValue.isBool())
-    {
-        return errorValue.toBool();
-    }
-    if (errorValue.isDouble())
-    {
-        return errorValue.toDouble() != 0.0;
-    }
-    if (errorValue.isString())
-    {
-        return !errorValue.toString().trimmed().isEmpty();
-    }
-    if (errorValue.isObject())
-    {
-        return !errorValue.toObject().isEmpty();
-    }
-    if (errorValue.isArray())
-    {
-        return !errorValue.toArray().isEmpty();
-    }
-
-    return true;
+    const QJsonObject nestedResponse = root.value(QStringLiteral("response")).toObject();
+    return !nestedResponse.isEmpty() && hasNonEmptyErrorValue(nestedResponse.value(QStringLiteral("error")));
 }
 
 QString errorMessageFromBody(const QByteArray &body)
@@ -195,62 +277,26 @@ QString errorMessageFromBody(const QByteArray &body)
     const QJsonObject root = document.object();
     QStringList details;
 
-    const QJsonValue errorValue = root.value(QStringLiteral("error"));
-    if (errorValue.isObject())
+    appendErrorValueDetails(root.value(QStringLiteral("error")), &details);
+    const QJsonObject nestedResponse = root.value(QStringLiteral("response")).toObject();
+    if (!nestedResponse.isEmpty())
     {
-        const QJsonObject error = errorValue.toObject();
-        const QString message = error.value(QStringLiteral("message")).toString().trimmed();
-        const QJsonValue codeValue = error.value(QStringLiteral("code"));
-        const QString code = codeValue.isString()
-            ? codeValue.toString().trimmed()
-            : (codeValue.isDouble() ? QString::number(codeValue.toInt()) : QString());
-        const QString type = error.value(QStringLiteral("type")).toString().trimmed();
-        const QString status = error.value(QStringLiteral("status")).toString().trimmed();
-
-        if (!message.isEmpty())
-        {
-            details.append(safeTextSummary(message));
-        }
-        if (!code.isEmpty())
-        {
-            details.append(QStringLiteral("code=") + code);
-        }
-        if (!type.isEmpty() && type != code)
-        {
-            details.append(QStringLiteral("type=") + type);
-        }
-        if (!status.isEmpty() && status != code && status != type)
-        {
-            details.append(QStringLiteral("status=") + status);
-        }
-    }
-    else if (errorValue.isString())
-    {
-        const QString error = errorValue.toString().trimmed();
-        if (!error.isEmpty())
-        {
-            details.append(safeTextSummary(error));
-        }
+        appendErrorValueDetails(nestedResponse.value(QStringLiteral("error")), &details);
     }
 
     const QString message = root.value(QStringLiteral("message")).toString().trimmed();
-    if (!message.isEmpty() && !details.contains(message))
+    if (!message.isEmpty() && !details.contains(safeTextSummary(message)))
     {
         details.append(safeTextSummary(message));
     }
 
     const QString requestId = root.value(QStringLiteral("request_id")).toString().trimmed();
-    if (!requestId.isEmpty())
+    if (!requestId.isEmpty() && !details.isEmpty())
     {
         details.append(QStringLiteral("request_id=") + requestId);
     }
 
-    if (!details.isEmpty())
-    {
-        return details.join(QStringLiteral("; "));
-    }
-
-    return responseBodySummary(body);
+    return details.join(QStringLiteral("; "));
 }
 
 QString responseBodySummary(const QByteArray &body)

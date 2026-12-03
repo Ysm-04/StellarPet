@@ -1,13 +1,16 @@
 #include "PetWindow.h"
 
+#include "../agent_bridge/AgentHookManager.h"
 #include "../agent_bridge/AgentStatusCodec.h"
 #include "../agent_bridge/AgentStatusServer.h"
+#include "../agent_bridge/AgentWindowActivator.h"
 #include "../ai/AIProviderFactory.h"
 #include "../ai/ConversationManager.h"
 #include "../ai/ConversationStore.h"
 #include "../ai/LongTermMemoryCommandParser.h"
 #include "../ai/LongTermMemoryExtractor.h"
 #include "../ai/LongTermMemoryStore.h"
+#include "../ai/MultimodalMessageCodec.h"
 #include "../assistant/CommandDispatcher.h"
 #include "../character/CharacterPackageLoader.h"
 #include "../character/CharacterPackageRepository.h"
@@ -18,9 +21,12 @@
 #include "../reminder/ReminderManager.h"
 #include "../reminder/ReminderSoundPlayer.h"
 #include "../reminder/ReminderSoundRepository.h"
+#include "../system/DesktopShortcutController.h"
 #include "../system/StartupManager.h"
 #include "../util/Logger.h"
 #include "../util/MarkdownFormatter.h"
+#include "../vision/ScreenCaptureController.h"
+#include "../vision/VisionAttachmentHelper.h"
 #include "../web/WebCapabilityDetector.h"
 #include "../web/WebChatManager.h"
 #include "../web/WebStore.h"
@@ -36,9 +42,12 @@
 
 #include <QAction>
 #include <QApplication>
+#include <QClipboard>
 #include <QContextMenuEvent>
 #include <QCursor>
 #include <QDialog>
+#include <QDragEnterEvent>
+#include <QDropEvent>
 #include <QFont>
 #include <QFrame>
 #include <QGuiApplication>
@@ -47,17 +56,21 @@
 #include <QList>
 #include <QMenu>
 #include <QMessageBox>
+#include <QMimeData>
 #include <QMouseEvent>
 #include <QPixmap>
 #include <QPointF>
 #include <QPointer>
 #include <QPushButton>
 #include <QRandomGenerator>
+#include <QRegularExpression>
 #include <QScreen>
 #include <QSet>
 #include <QShowEvent>
 #include <QStringList>
 #include <QTime>
+#include <QUrl>
+#include <QUrlQuery>
 #include <QVBoxLayout>
 #include <QtGlobal>
 
@@ -68,7 +81,6 @@
 namespace
 {
 constexpr int MaxUserMessageLength = 4000;
-constexpr int ChatInputLowerOffsetY = 48;
 constexpr int StreamBubbleUpdateIntervalMs = 80;
 constexpr int MinAnimationTargetSide = 32;
 constexpr int MaxAnimationTargetSide = 2048;
@@ -169,6 +181,16 @@ AppConfig normalizedAppConfig(AppConfig config)
     config.agentBubbleNotifyLevel = (notifyLevel == QStringLiteral("all") || notifyLevel == QStringLiteral("silent"))
         ? notifyLevel
         : QStringLiteral("attention");
+    config.toggleChatShortcut = DesktopShortcutController::normalizeShortcutText(config.toggleChatShortcut);
+    config.captureScreenShortcut = DesktopShortcutController::normalizeShortcutText(config.captureScreenShortcut);
+    const QString visionMode = config.visionProviderMode.trimmed().toLower();
+    config.visionProviderMode = (visionMode == QStringLiteral("openai")
+        || visionMode == QStringLiteral("google")
+        || visionMode == QStringLiteral("deepseek")
+        || visionMode == QStringLiteral("custom"))
+        ? visionMode
+        : QStringLiteral("follow");
+    config.visionModelOverride = config.visionModelOverride.trimmed();
     return config;
 }
 
@@ -286,6 +308,22 @@ QString stripWebStatusNoticeFooter(QString text)
     return text.trimmed();
 }
 
+QString stripTrailingModelSourcesSection(QString text)
+{
+    static const QRegularExpression trailingSourcesRegex(
+        QStringLiteral("(?:\\r?\\n)+\\s*(?:\\*\\*|#{1,4}\\s*)?(?:参考)?来源\\s*[：:]\\s*(?:\\*\\*)?\\s*(?:\\r?\\n+\\s*(?:[-*•]|\\d+[.)、])\\s*\\S[^\\r\\n]*)+\\s*$"));
+    static const QRegularExpression sourcesBeforeClosingRemarkRegex(
+        QStringLiteral("(?:\\r?\\n)+\\s*(?:\\*\\*|#{1,4}\\s*)?(?:参考)?来源\\s*[：:]\\s*(?:\\*\\*)?\\s*(?:\\r?\\n+\\s*(?:[-*•]|\\d+[.)、])\\s*\\S[^\\r\\n]*)+(?=(?:\\r?\\n){1,3}\\s*[^\\r\\n#*\\-•0-9]{1,60}\\s*$)"));
+    text = text.trimmed();
+    const QString withoutTrailing = QString(text).remove(trailingSourcesRegex).trimmed();
+    if (withoutTrailing.size() < text.size())
+    {
+        return withoutTrailing;
+    }
+    text.remove(sourcesBeforeClosingRemarkRegex);
+    return text.trimmed();
+}
+
 }
 
 PetWindow::PetWindow(QWidget *parent)
@@ -302,11 +340,13 @@ PetWindow::PetWindow(QWidget *parent, const AppConfig &initialConfig)
     , m_chatInputDialog(std::make_unique<ChatInputDialog>(MaxUserMessageLength, this))
     , m_conversationManager(std::make_unique<ConversationManager>())
     , m_conversationStore(std::make_unique<ConversationStore>(ConfigManager().conversationHistoryPath()))
+    , m_shortcutController(std::make_unique<DesktopShortcutController>())
     , m_longTermMemoryStore(std::make_unique<LongTermMemoryStore>(ConfigManager().longTermMemoryPath()))
     , m_longTermMemoryExtractor(std::make_unique<LongTermMemoryExtractor>())
     , m_notificationDispatcher(std::make_unique<NotificationDispatcher>())
     , m_reminderManager(std::make_unique<ReminderManager>())
     , m_reminderSoundPlayer(std::make_unique<ReminderSoundPlayer>())
+    , m_screenCaptureController(std::make_unique<ScreenCaptureController>())
     , m_webChatManager(std::make_unique<WebChatManager>())
     , m_weatherManager(std::make_unique<WeatherManager>())
     , m_petView(new PetView(this))
@@ -317,6 +357,7 @@ PetWindow::PetWindow(QWidget *parent, const AppConfig &initialConfig)
 {
     setAttribute(Qt::WA_TranslucentBackground);
     setWindowFlags(Qt::FramelessWindowHint | Qt::Tool | Qt::WindowStaysOnTopHint);
+    setAcceptDrops(true);
     setMouseTracking(true);
 
     auto *layout = new QVBoxLayout(this);
@@ -396,8 +437,8 @@ PetWindow::PetWindow(QWidget *parent, const AppConfig &initialConfig)
 
     QPointer<PetWindow> window(this);
     refreshChatInputWebToggle();
-    m_chatInputDialog->setSubmitCallback([window](const QString &message, bool webEnabled) {
-        return !window.isNull() && window->submitChatMessage(message, webEnabled);
+    m_chatInputDialog->setSubmitCallback([window](const QString &message, const QVector<ChatAttachment> &attachments, bool webEnabled) {
+        return !window.isNull() && window->submitChatMessage(message, attachments, webEnabled);
     });
     m_chatInputDialog->setWebToggleChangedCallback([window](bool webEnabled) {
         if (!window.isNull())
@@ -405,6 +446,36 @@ PetWindow::PetWindow(QWidget *parent, const AppConfig &initialConfig)
             window->saveWebTogglePreference(webEnabled);
         }
     });
+    m_chatInputDialog->setRequestCaptureCallback([window]() {
+        if (!window.isNull())
+        {
+            window->startRegionScreenCapture();
+        }
+    });
+    m_chatInputDialog->setPositionChangedCallback([window](const QPoint &bottomLeftAnchor) {
+        if (window.isNull())
+        {
+            return;
+        }
+        window->m_appConfig.chatInputPosition = bottomLeftAnchor;
+        window->m_appConfig.hasChatInputPosition = true;
+        ConfigManager().saveAppConfig(window->currentAppConfig());
+    });
+    if (m_shortcutController)
+    {
+        m_shortcutController->setActionCallback(DesktopShortcutAction::ToggleChatInput, [window]() {
+            if (!window.isNull())
+            {
+                window->toggleChatInputFromShortcut();
+            }
+        });
+        m_shortcutController->setActionCallback(DesktopShortcutAction::CaptureScreenRegion, [window]() {
+            if (!window.isNull())
+            {
+                window->startRegionScreenCapture();
+            }
+        });
+    }
     m_reminderManager->setTriggeredCallback([window](const ReminderItem &item) {
         if (!window.isNull())
         {
@@ -423,6 +494,50 @@ PetWindow::PetWindow(QWidget *parent, const AppConfig &initialConfig)
             window->dismissExternalAgentSession(sessionKey);
         }
     });
+    m_agentStatusBar->setPauseSessionCallback([window](const QString &sessionKey) {
+        if (!window.isNull())
+        {
+            window->pauseExternalAgentSession(sessionKey);
+        }
+    });
+    m_agentStatusBar->setActivateSessionCallback([window](const QString &sessionKey) {
+        if (!window.isNull())
+        {
+            window->activateExternalAgentSession(sessionKey);
+        }
+    });
+    m_agentStatusBar->setActivateSourceCallback([window](const QString &source) {
+        if (!window.isNull())
+        {
+            window->activateExternalAgentSource(source);
+        }
+    });
+    m_agentStatusBar->setCaptureForSessionCallback([window](const QString &sessionKey) {
+        if (!window.isNull())
+        {
+            window->captureRegionAndActivateSession(sessionKey);
+        }
+    });
+    m_agentStatusBar->setCaptureForSourceCallback([window](const QString &source) {
+        if (!window.isNull())
+        {
+            window->captureRegionAndActivateSource(source);
+        }
+    });
+    m_chatBubble->setInternalLinkCallback([window](const QUrl &url) {
+        if (window.isNull())
+        {
+            return;
+        }
+        if (url.host() == QStringLiteral("focus-agent"))
+        {
+            const QString key = QUrlQuery(url).queryItemValue(QStringLiteral("key"));
+            if (!key.isEmpty())
+            {
+                window->activateExternalAgentSession(key);
+            }
+        }
+    });
     m_agentStatusBar->setClearAllCallback([window]() {
         if (!window.isNull())
         {
@@ -437,13 +552,33 @@ PetWindow::PetWindow(QWidget *parent, const AppConfig &initialConfig)
             window->syncExternalAgentPresentation(window->m_agentSessionRegistry.arbitrate(nowMs), nullptr, false);
         }
     });
+    m_agentStatusBar->setTogglePinCallback([window](bool pinned) {
+        if (window.isNull())
+        {
+            return;
+        }
+        window->m_appConfig.pinAgentStatusBar = pinned;
+        ConfigManager().saveAppConfig(window->currentAppConfig());
+        window->refreshInstalledAgentSources();
+        const qint64 nowMs = window->m_interactionClock.elapsed();
+        window->syncExternalAgentPresentation(window->m_agentSessionRegistry.arbitrate(nowMs), nullptr, false);
+    });
 
     loadInitialImage();
     configureAgentBridge();
+    configureGlobalShortcuts();
 }
 
 PetWindow::~PetWindow()
 {
+    if (m_screenCaptureController)
+    {
+        m_screenCaptureController->cancel();
+    }
+    if (m_shortcutController)
+    {
+        m_shortcutController->unregisterAll();
+    }
     m_agentPruneTimer.stop();
     if (m_agentStatusServer)
     {
@@ -486,6 +621,7 @@ void PetWindow::applyAppConfig(const AppConfig &config)
     setAlwaysOnTop(m_appConfig.alwaysOnTop);
     configureConversation(loadPersistedHistory);
     configureAgentBridge();
+    configureGlobalShortcuts();
 
     if (!m_appConfig.enableTouchInteraction)
     {
@@ -611,14 +747,26 @@ void PetWindow::resumeAnimation()
 void PetWindow::showBubbleMessage(const QString &message, bool renderMarkdown)
 {
     hideReminderActions();
-    m_chatBubble->showMessage(message, bubbleAnchorPosition(), 10000, false, renderMarkdown);
+    m_chatBubble->showMessage(
+        message,
+        bubbleAnchorPosition(),
+        10000,
+        false,
+        renderMarkdown,
+        ChatBubble::BubblePriority::UserChat);
 }
 
 void PetWindow::showPendingRequestBubble(const QString &message)
 {
     hideReminderActions();
     // The request callback replaces this message on completion, failure or cancellation.
-    m_chatBubble->showMessage(message, bubbleAnchorPosition(), 0);
+    m_chatBubble->showMessage(
+        message,
+        bubbleAnchorPosition(),
+        0,
+        false,
+        false,
+        ChatBubble::BubblePriority::UserChat);
 }
 
 void PetWindow::openSettingsDialog()
@@ -776,9 +924,14 @@ void PetWindow::openSettingsDialog()
             refreshActiveCharacterPersona();
         },
         this);
+    dialog.setRuntimeShortcutStatusSummary(
+        m_shortcutController ? m_shortcutController->statusSummary() : QString());
     centerDialogOnScreen(&dialog, this);
     if (dialog.exec() != QDialog::Accepted)
     {
+        refreshInstalledAgentSources();
+        const qint64 nowMs = m_interactionClock.elapsed();
+        syncExternalAgentPresentation(m_agentSessionRegistry.arbitrate(nowMs), nullptr, false);
         return;
     }
 
@@ -873,13 +1026,16 @@ void PetWindow::contextMenuEvent(QContextMenuEvent *event)
     topAction->setChecked(m_alwaysOnTop);
 
     const bool aiRequestRunning = hasActiveAIRequest();
+    const bool captureBusy = isScreenCaptureBusy();
     QAction *chatAction = menu.addAction(QStringLiteral("聊天"));
     chatAction->setEnabled(!aiRequestRunning);
+    QAction *captureRegionAction = menu.addAction(QStringLiteral("框选识屏"));
+    captureRegionAction->setEnabled(!aiRequestRunning && !captureBusy);
+    QAction *captureScreenAction = menu.addAction(QStringLiteral("截取当前屏"));
+    captureScreenAction->setEnabled(!aiRequestRunning && !captureBusy);
     QAction *showConversationAction = menu.addAction(QStringLiteral("显示对话"));
     QAction *cancelAIAction = menu.addAction(QStringLiteral("取消当前请求"));
     cancelAIAction->setEnabled(aiRequestRunning);
-    QAction *clearConversationAction = menu.addAction(QStringLiteral("清空对话"));
-    clearConversationAction->setEnabled(m_conversationManager && m_conversationManager->hasHistory());
     QAction *settingsAction = nullptr;
     if (m_settingsFallbackInContextMenuEnabled)
     {
@@ -900,6 +1056,14 @@ void PetWindow::contextMenuEvent(QContextMenuEvent *event)
     {
         startChat();
     }
+    else if (selectedAction == captureRegionAction)
+    {
+        startRegionScreenCapture();
+    }
+    else if (selectedAction == captureScreenAction)
+    {
+        startFullScreenCapture();
+    }
     else if (selectedAction == showConversationAction)
     {
         showConversationHistory();
@@ -907,10 +1071,6 @@ void PetWindow::contextMenuEvent(QContextMenuEvent *event)
     else if (selectedAction == cancelAIAction)
     {
         cancelActiveAIRequest();
-    }
-    else if (selectedAction == clearConversationAction)
-    {
-        clearConversation();
     }
     else if (settingsAction != nullptr && selectedAction == settingsAction)
     {
@@ -939,13 +1099,292 @@ void PetWindow::startChat()
     }
 
     refreshChatInputWebToggle();
-    m_chatInputDialog->showAt(chatInputAnchorPosition());
+    QRect availableScreenRect;
+    const QPoint anchor = resolveChatInputBottomLeftAnchor(&availableScreenRect);
+    m_chatInputDialog->showAtBottomLeftAnchor(anchor, availableScreenRect);
+}
+
+void PetWindow::configureGlobalShortcuts()
+{
+    if (!m_shortcutController)
+    {
+        return;
+    }
+
+    m_shortcutController->applyShortcuts(
+        m_appConfig.enableGlobalShortcuts,
+        m_appConfig.toggleChatShortcut,
+        m_appConfig.captureScreenShortcut);
+}
+
+void PetWindow::toggleChatInputFromShortcut()
+{
+    if (isScreenCaptureBusy())
+    {
+        return;
+    }
+
+    if (!isVisible())
+    {
+        activateFromExternalInstance();
+        startChat();
+        return;
+    }
+
+    if (m_chatInputDialog && m_chatInputDialog->isVisible())
+    {
+        m_chatInputDialog->hide();
+        return;
+    }
+
+    activateFromExternalInstance();
+    startChat();
+}
+
+bool PetWindow::isScreenCaptureBusy() const
+{
+    return m_screenCaptureController && m_screenCaptureController->isCapturing();
+}
+
+void PetWindow::startRegionScreenCapture()
+{
+    if (hasActiveAIRequest())
+    {
+        if (!isVisible())
+        {
+            activateFromExternalInstance();
+        }
+        showPendingRequestBubble(QStringLiteral("当前有请求正在进行，请稍后再识屏。"));
+        return;
+    }
+
+    if (!m_screenCaptureController || isScreenCaptureBusy())
+    {
+        return;
+    }
+
+    if (m_agentStatusBar)
+    {
+        m_agentStatusBar->hideDetailPopup();
+    }
+
+    const bool petWasHidden = !isVisible();
+    const bool inputWasVisible = m_chatInputDialog && m_chatInputDialog->isVisible();
+    const QVector<QWidget *> windowsToHide = {
+        this,
+        m_chatBubble.get(),
+        m_agentStatusBar.get(),
+        m_chatInputDialog.get(),
+        m_chatHistoryPanel.get(),
+        m_reminderActionPanel.get(),
+    };
+
+    QPointer<PetWindow> window(this);
+    m_screenCaptureController->captureRegion(
+        windowsToHide,
+        [window]() {
+            if (!window.isNull())
+            {
+                window->m_transientCaptureHiding = true;
+                if (window->m_chatInputDialog)
+                {
+                    window->m_chatInputDialog->setCaptureSuspended(true);
+                }
+            }
+        },
+        [window, petWasHidden, inputWasVisible](const ScreenCaptureResult &result) {
+            if (window.isNull())
+            {
+                return;
+            }
+
+            window->m_transientCaptureHiding = false;
+            if (window->m_chatInputDialog)
+            {
+                window->m_chatInputDialog->setCaptureSuspended(false);
+            }
+
+            if (result.captured)
+            {
+                if (petWasHidden)
+                {
+                    window->activateFromExternalInstance();
+                }
+                if (window->m_chatInputDialog)
+                {
+                    window->m_chatInputDialog->addAttachments({result.attachment});
+                }
+                QTimer::singleShot(0, window.data(), [window]() {
+                    if (!window.isNull())
+                    {
+                        window->startChat();
+                    }
+                });
+                return;
+            }
+
+            if (!result.canceled && !result.errorMessage.isEmpty())
+            {
+                if (petWasHidden)
+                {
+                    window->activateFromExternalInstance();
+                }
+                window->showBubbleMessage(result.errorMessage);
+                return;
+            }
+
+            if (result.canceled && inputWasVisible)
+            {
+                QTimer::singleShot(0, window.data(), [window]() {
+                    if (!window.isNull())
+                    {
+                        window->startChat();
+                    }
+                });
+            }
+        });
+}
+
+void PetWindow::startFullScreenCapture()
+{
+    if (hasActiveAIRequest())
+    {
+        if (!isVisible())
+        {
+            activateFromExternalInstance();
+        }
+        showPendingRequestBubble(QStringLiteral("当前有请求正在进行，请稍后再识屏。"));
+        return;
+    }
+
+    if (!m_screenCaptureController || isScreenCaptureBusy())
+    {
+        return;
+    }
+
+    if (m_agentStatusBar)
+    {
+        m_agentStatusBar->hideDetailPopup();
+    }
+
+    const bool petWasHidden = !isVisible();
+    const bool inputWasVisible = m_chatInputDialog && m_chatInputDialog->isVisible();
+    const QVector<QWidget *> windowsToHide = {
+        this,
+        m_chatBubble.get(),
+        m_agentStatusBar.get(),
+        m_chatInputDialog.get(),
+        m_chatHistoryPanel.get(),
+        m_reminderActionPanel.get(),
+    };
+
+    QPointer<PetWindow> window(this);
+    m_screenCaptureController->captureCurrentScreen(
+        this,
+        windowsToHide,
+        [window]() {
+            if (!window.isNull())
+            {
+                window->m_transientCaptureHiding = true;
+                if (window->m_chatInputDialog)
+                {
+                    window->m_chatInputDialog->setCaptureSuspended(true);
+                }
+            }
+        },
+        [window, petWasHidden, inputWasVisible](const ScreenCaptureResult &result) {
+            if (window.isNull())
+            {
+                return;
+            }
+
+            window->m_transientCaptureHiding = false;
+            if (window->m_chatInputDialog)
+            {
+                window->m_chatInputDialog->setCaptureSuspended(false);
+            }
+
+            if (result.captured)
+            {
+                if (petWasHidden)
+                {
+                    window->activateFromExternalInstance();
+                }
+                if (window->m_chatInputDialog)
+                {
+                    window->m_chatInputDialog->addAttachments({result.attachment});
+                }
+                QTimer::singleShot(0, window.data(), [window]() {
+                    if (!window.isNull())
+                    {
+                        window->startChat();
+                    }
+                });
+                return;
+            }
+
+            if (!result.canceled && !result.errorMessage.isEmpty())
+            {
+                if (petWasHidden)
+                {
+                    window->activateFromExternalInstance();
+                }
+                window->showBubbleMessage(result.errorMessage);
+                return;
+            }
+
+            if (result.canceled && inputWasVisible)
+            {
+                QTimer::singleShot(0, window.data(), [window]() {
+                    if (!window.isNull())
+                    {
+                        window->startChat();
+                    }
+                });
+            }
+        });
+}
+
+AIConfig PetWindow::resolveEffectiveAIConfig(bool hasImages) const
+{
+    ConfigManager configManager;
+    const AIConfigStore store = configManager.loadAIConfigStore();
+    const QString activeProvider = store.activeProvider.trimmed().toLower();
+    AIConfig config = store.providers.value(activeProvider, defaultAIConfigForProvider(activeProvider));
+
+    if (!hasImages)
+    {
+        return config;
+    }
+
+    const QString visionMode = m_appConfig.visionProviderMode.trimmed().toLower();
+    if (!visionMode.isEmpty() && visionMode != QStringLiteral("follow"))
+    {
+        config = store.providers.value(visionMode, defaultAIConfigForProvider(visionMode));
+    }
+
+    const QString modelOverride = m_appConfig.visionModelOverride.trimmed();
+    if (!modelOverride.isEmpty())
+    {
+        config.model = modelOverride;
+    }
+
+    return config;
 }
 
 bool PetWindow::submitChatMessage(const QString &message, bool webEnabled)
 {
+    return submitChatMessage(message, {}, webEnabled);
+}
+
+bool PetWindow::submitChatMessage(
+    const QString &message,
+    const QVector<ChatAttachment> &attachments,
+    bool webEnabled)
+{
     const QString normalizedMessage = message.trimmed();
-    if (normalizedMessage.isEmpty())
+    const QVector<ChatAttachment> validImages = MultimodalMessageCodec::validImageAttachments(attachments);
+    if (normalizedMessage.isEmpty() && validImages.isEmpty())
     {
         return false;
     }
@@ -955,6 +1394,14 @@ bool PetWindow::submitChatMessage(const QString &message, bool webEnabled)
         playState(QStringLiteral("error"), false);
         showBubbleMessage(QStringLiteral("消息太长，请控制在 4000 字以内。"));
         return false;
+    }
+
+    if (!validImages.isEmpty())
+    {
+        saveWebTogglePreference(webEnabled);
+        return webEnabled
+            ? submitWebChatMessage(normalizedMessage, validImages)
+            : submitAiChatMessage(normalizedMessage, validImages);
     }
 
     CommandDispatcher dispatcher;
@@ -1093,7 +1540,7 @@ bool PetWindow::handleLongTermMemoryChatMessage(const QString &message)
         if (recentHistory.isEmpty())
         {
             playState(QStringLiteral("talk"), false);
-            showBubbleMessage(QStringLiteral("当前还没有可参考的近期对话记录。你可以直接对我说“记住我正在开发 QtDesktopPet 桌面宠物项目”。"));
+            showBubbleMessage(QStringLiteral("当前还没有可参考的近期对话记录。你可以直接对我说“记住我正在开发 StellarPet 桌面宠物项目”。"));
             m_behaviorReturnTimer.start(ChatFinishedReturnDelayMs);
             return true;
         }
@@ -1119,7 +1566,7 @@ bool PetWindow::handleLongTermMemoryChatMessage(const QString &message)
         config.stream = false;
         config.timeoutMs = qBound(10000, config.timeoutMs, 30000);
         config.temperature = 0.1;
-        config.maxTokens = 1024;
+        config.maxTokens = qBound(2048, config.maxTokens, 4096);
 
         std::unique_ptr<LLMProvider> provider = AIProviderFactory::createProvider(config);
         if (!provider)
@@ -1234,7 +1681,7 @@ void PetWindow::triggerLongTermMemoryExtractionIfNeeded(const QString &userMessa
     config.stream = false;
     config.timeoutMs = qBound(10000, config.timeoutMs, 30000);
     config.temperature = 0.1;
-    config.maxTokens = 1024;
+    config.maxTokens = qBound(2048, config.maxTokens, 4096);
 
     std::unique_ptr<LLMProvider> provider = AIProviderFactory::createProvider(config);
     if (!provider)
@@ -1341,7 +1788,7 @@ bool PetWindow::handleWeatherChatMessage(const QString &message)
 
 
 
-bool PetWindow::submitWebChatMessage(const QString &message)
+bool PetWindow::submitWebChatMessage(const QString &message, const QVector<ChatAttachment> &attachments)
 {
     if (!m_webChatManager)
     {
@@ -1364,8 +1811,12 @@ bool PetWindow::submitWebChatMessage(const QString &message)
         return false;
     }
 
-    ConfigManager configManager;
-    AIConfig aiConfig = configManager.loadAIConfig();
+    const QVector<ChatAttachment> validImages = MultimodalMessageCodec::validImageAttachments(attachments);
+    const bool hasCurrentImages = !validImages.isEmpty();
+    bool includeHistoryImages = m_conversationManager && m_conversationManager->hasPendingHistoryImages();
+    bool effectiveHasImages = hasCurrentImages || includeHistoryImages;
+    const bool hasExplicitUserText = !message.trimmed().isEmpty();
+    AIConfig aiConfig = resolveEffectiveAIConfig(effectiveHasImages);
 
     WebStore webStore;
     QString webConfigError;
@@ -1375,13 +1826,46 @@ bool PetWindow::submitWebChatMessage(const QString &message)
         Logger::warning(QStringLiteral("Web config load warning: ") + webConfigError);
     }
 
-    const WebCapability capability = WebCapabilityDetector::detect(aiConfig, webConfig);
+    WebCapability capability = WebCapabilityDetector::detect(aiConfig, webConfig);
+    if (!capability.supported && !hasCurrentImages && includeHistoryImages)
+    {
+        const AIConfig primaryConfig = resolveEffectiveAIConfig(false);
+        const WebCapability primaryCapability = WebCapabilityDetector::detect(primaryConfig, webConfig);
+        if (primaryCapability.supported)
+        {
+            const bool sameTarget =
+                primaryConfig.provider.trimmed().compare(aiConfig.provider.trimmed(), Qt::CaseInsensitive) == 0
+                && primaryConfig.model.trimmed().compare(aiConfig.model.trimmed(), Qt::CaseInsensitive) == 0
+                && primaryConfig.baseUrl.trimmed().compare(aiConfig.baseUrl.trimmed(), Qt::CaseInsensitive) == 0;
+            aiConfig = primaryConfig;
+            capability = primaryCapability;
+            if (!sameTarget)
+            {
+                includeHistoryImages = false;
+                effectiveHasImages = false;
+            }
+        }
+    }
     if (!capability.supported)
     {
         playState(QStringLiteral("talk"), false);
         showBubbleMessage(capability.userMessage);
         refreshChatInputWebToggle();
         return false;
+    }
+
+    if (effectiveHasImages)
+    {
+        QString visionHint;
+        if (MultimodalMessageCodec::isKnownTextOnlyVisionTarget(
+                aiConfig,
+                capability.kind == WebProviderKind::DeepSeekWebTools,
+                &visionHint))
+        {
+            playState(QStringLiteral("error"), false);
+            showBubbleMessage(visionHint);
+            return false;
+        }
     }
 
     QString runtimeError;
@@ -1393,7 +1877,9 @@ bool PetWindow::submitWebChatMessage(const QString &message)
         return false;
     }
 
-    const QString chatMessage = message.trimmed();
+    const QString chatMessage = message.trimmed().isEmpty() && hasCurrentImages
+        ? MultimodalMessageCodec::defaultImagePrompt()
+        : message.trimmed();
     if (chatMessage.isEmpty())
     {
         return false;
@@ -1407,7 +1893,10 @@ bool PetWindow::submitWebChatMessage(const QString &message)
     }
 
     m_conversationManager->setConversationMetadata(runtimeConfig.provider, runtimeConfig.model);
-    ChatRequest request = m_conversationManager->buildRequestForUserMessage(chatMessage);
+    ChatRequest request = m_conversationManager->buildRequestForUserMessage(
+        chatMessage,
+        validImages,
+        includeHistoryImages);
     if (request.messages.isEmpty())
     {
         playState(QStringLiteral("error"), false);
@@ -1416,44 +1905,92 @@ bool PetWindow::submitWebChatMessage(const QString &message)
     }
 
     stopAnimationPrewarm();
+    m_streamingAssistantText.clear();
+    m_streamBubbleUpdateTimer.stop();
+    m_streamingChatActive = true;
+    m_streamingTalkStarted = false;
+    m_behaviorReturnTimer.stop();
     playState(QStringLiteral("think"), false);
     hideReminderActions();
-    showPendingRequestBubble(QStringLiteral("正在联网思考..."));
+    showPendingRequestBubble(hasCurrentImages ? QStringLiteral("正在识屏并联网思考...") : QStringLiteral("正在联网思考..."));
 
     QPointer<PetWindow> window(this);
     WebChatRequest webRequest;
     webRequest.chatRequest = request;
     webRequest.aiConfig = runtimeConfig;
     webRequest.webConfig = webConfig;
-    m_webChatManager->sendWebChat(webRequest, [window, chatMessage](const WebChatResponse &response) {
-        if (window.isNull())
-        {
-            return;
-        }
+    m_webChatManager->sendStreamingWebChat(
+        webRequest,
+        [window](const QString &delta) {
+            if (!window.isNull())
+            {
+                window->handleChatStreamDelta(delta);
+            }
+        },
+        [window, chatMessage, validImages, runtimeConfig, hasCurrentImages, includeHistoryImages, effectiveHasImages, hasExplicitUserText](const WebChatResponse &response) {
+            if (window.isNull())
+            {
+                return;
+            }
 
-        if (!response.success)
-        {
-            window->playState(QStringLiteral("error"), false);
-            window->showBubbleMessage(response.errorMessage.isEmpty()
-                ? QStringLiteral("联网请求失败。")
-                : response.errorMessage);
-            window->m_behaviorReturnTimer.start(ChatFinishedReturnDelayMs);
-            return;
-        }
+            window->m_streamBubbleUpdateTimer.stop();
+            if (!response.success)
+            {
+                window->cancelStreamingChat();
+                window->m_streamingAssistantText.clear();
+                window->playState(QStringLiteral("error"), false);
+                QString errMsg = response.errorMessage.isEmpty()
+                    ? QStringLiteral("联网请求失败。")
+                    : response.errorMessage;
+                if (!hasCurrentImages
+                    && includeHistoryImages
+                    && MultimodalMessageCodec::isVisionUnsupportedError(response.httpStatus, errMsg))
+                {
+                    if (window->m_conversationManager)
+                    {
+                        window->m_conversationManager->clearHistoryAttachments();
+                    }
+                    errMsg += QStringLiteral("\n（已自动清理前序对话残留截图，重新发送即可使用当前模型继续对话。）");
+                }
+                else if (effectiveHasImages)
+                {
+                    errMsg = MultimodalMessageCodec::appendVisionUnsupportedHintIfRelevant(
+                        response.httpStatus,
+                        errMsg,
+                        runtimeConfig);
+                }
+                window->showBubbleMessage(errMsg);
+                window->m_behaviorReturnTimer.start(ChatFinishedReturnDelayMs);
+                return;
+            }
 
-        window->playState(QStringLiteral("talk"), false);
-        const QString displayText = window->formatWebChatResponseForDisplay(response);
-        const QString historyText = window->formatWebChatResponseForHistory(response);
-        if (window->m_conversationManager)
-        {
-            window->m_conversationManager->appendExternalExchange(chatMessage, historyText);
-        }
-        window->saveConversationHistoryIfNeeded();
-        window->refreshChatHistoryPanel();
-        window->showBubbleMessage(displayText, true);
-        window->triggerLongTermMemoryExtractionIfNeeded(chatMessage, response.content);
-        window->m_behaviorReturnTimer.start(ChatFinishedReturnDelayMs);
-    });
+            const bool shouldReturnToIdleAfterChat =
+                window->m_streamingTalkStarted
+                || window->m_stateMachine.currentState() == QStringLiteral("think")
+                || window->m_stateMachine.currentState() == QStringLiteral("talk")
+                || window->m_frameAnimator.currentStateName() == QStringLiteral("think")
+                || window->m_frameAnimator.currentStateName() == QStringLiteral("talk");
+            window->finishStreamingChat();
+            const QString displayText = window->formatWebChatResponseForDisplay(response);
+            const QString historyText = window->formatWebChatResponseForHistory(response);
+            if (window->m_conversationManager)
+            {
+                window->m_conversationManager->appendExternalExchange(chatMessage, historyText, validImages);
+            }
+            window->saveConversationHistoryIfNeeded();
+            window->refreshChatHistoryPanel();
+            window->m_streamingAssistantText = displayText;
+            window->flushStreamingBubble(true);
+            if (!hasCurrentImages || hasExplicitUserText)
+            {
+                const QString memoryUserText = MultimodalMessageCodec::decorateHistoryUserContent(chatMessage, validImages);
+                window->triggerLongTermMemoryExtractionIfNeeded(memoryUserText, response.content);
+            }
+            if (shouldReturnToIdleAfterChat)
+            {
+                window->m_behaviorReturnTimer.start(ChatFinishedReturnDelayMs);
+            }
+        });
     return true;
 }
 
@@ -1479,6 +2016,7 @@ QString PetWindow::formatWebChatResponseForDisplay(const WebChatResponse &respon
 
     if (!response.citations.isEmpty())
     {
+        message = stripTrailingModelSourcesSection(message);
         message += QStringLiteral("\n\n**来源：**\n") + webCitationListText(response.citations);
     }
     else if (!response.usedWeb)
@@ -1505,6 +2043,7 @@ QString PetWindow::formatWebChatResponseForHistory(const WebChatResponse &respon
     const WebConfig webConfig = webStore.load();
     if (webConfig.showCitations && !response.citations.isEmpty())
     {
+        message = stripTrailingModelSourcesSection(message);
         message += QStringLiteral("\n\n**来源：**\n") + webCitationListText(response.citations);
     }
 
@@ -1635,7 +2174,13 @@ void PetWindow::showTriggeredReminder(const ReminderItem &item)
         : QStringLiteral("talk");
     playState(reminderState, false);
     hideReminderActions();
-    m_chatBubble->showMessage(QStringLiteral("到时间啦：%1").arg(item.title), bubbleAnchorPosition(), 0);
+    m_chatBubble->showMessage(
+        QStringLiteral("到时间啦：%1").arg(item.title),
+        bubbleAnchorPosition(),
+        0,
+        false,
+        false,
+        ChatBubble::BubblePriority::Reminder);
     showReminderActions(item);
 }
 
@@ -1796,7 +2341,7 @@ void PetWindow::snoozeTriggeredReminder(const ReminderItem &item)
     });
 }
 
-bool PetWindow::submitAiChatMessage(const QString &message)
+bool PetWindow::submitAiChatMessage(const QString &message, const QVector<ChatAttachment> &attachments)
 {
     if (hasActiveWebRequest())
     {
@@ -1816,14 +2361,31 @@ bool PetWindow::submitAiChatMessage(const QString &message)
         return false;
     }
 
-    const QString chatMessage = message.trimmed();
+    const QVector<ChatAttachment> validImages = MultimodalMessageCodec::validImageAttachments(attachments);
+    const bool hasCurrentImages = !validImages.isEmpty();
+    const bool hasHistoryImages = m_conversationManager->hasPendingHistoryImages();
+    const bool effectiveHasImages = hasCurrentImages || hasHistoryImages;
+    const bool hasExplicitUserText = !message.trimmed().isEmpty();
+    const QString chatMessage = !hasExplicitUserText && hasCurrentImages
+        ? MultimodalMessageCodec::defaultImagePrompt()
+        : message.trimmed();
     if (chatMessage.isEmpty())
     {
         return false;
     }
 
-    ConfigManager configManager;
-    AIConfig config = configManager.loadAIConfig();
+    AIConfig config = resolveEffectiveAIConfig(effectiveHasImages);
+    if (effectiveHasImages)
+    {
+        QString visionHint;
+        if (MultimodalMessageCodec::isKnownTextOnlyVisionTarget(config, false, &visionHint))
+        {
+            playState(QStringLiteral("error"), false);
+            showBubbleMessage(visionHint);
+            return false;
+        }
+    }
+
     QString errorMessage;
     if (!AIProviderFactory::prepareRuntimeConfig(config, &errorMessage))
     {
@@ -1855,18 +2417,20 @@ bool PetWindow::submitAiChatMessage(const QString &message)
     m_behaviorReturnTimer.stop();
     playState(QStringLiteral("think"), false);
     hideReminderActions();
-    showPendingRequestBubble(QStringLiteral("正在思考..."));
+    showPendingRequestBubble(hasCurrentImages ? QStringLiteral("正在识屏思考...") : QStringLiteral("正在思考..."));
 
+    const QString memoryUserText = MultimodalMessageCodec::decorateHistoryUserContent(chatMessage, validImages);
     QPointer<PetWindow> window(this);
     m_conversationManager->sendUserMessageStreaming(
         chatMessage,
+        validImages,
         [window](const QString &delta) {
             if (!window.isNull())
             {
                 window->handleChatStreamDelta(delta);
             }
         },
-        [window, chatMessage](const ChatResponse &response) {
+        [window, memoryUserText, config, hasCurrentImages, hasHistoryImages, effectiveHasImages, hasExplicitUserText](const ChatResponse &response) {
             if (window.isNull())
             {
                 return;
@@ -1886,7 +2450,10 @@ bool PetWindow::submitAiChatMessage(const QString &message)
                 window->flushStreamingBubble(true);
                 window->saveConversationHistoryIfNeeded();
                 window->refreshChatHistoryPanel();
-                window->triggerLongTermMemoryExtractionIfNeeded(chatMessage, response.content);
+                if (!hasCurrentImages || hasExplicitUserText)
+                {
+                    window->triggerLongTermMemoryExtractionIfNeeded(memoryUserText, response.content);
+                }
                 if (shouldReturnToIdleAfterChat)
                 {
                     window->m_behaviorReturnTimer.start(ChatFinishedReturnDelayMs);
@@ -1897,7 +2464,25 @@ bool PetWindow::submitAiChatMessage(const QString &message)
             window->cancelStreamingChat();
             window->m_streamingAssistantText.clear();
             window->playState(QStringLiteral("error"), false);
-            window->showBubbleMessage(QStringLiteral("AI 回复失败：") + userVisibleErrorMessage(response));
+            QString errMsg = QStringLiteral("AI 回复失败：") + userVisibleErrorMessage(response);
+            if (!hasCurrentImages
+                && hasHistoryImages
+                && MultimodalMessageCodec::isVisionUnsupportedError(response.httpStatus, errMsg))
+            {
+                if (window->m_conversationManager)
+                {
+                    window->m_conversationManager->clearHistoryAttachments();
+                }
+                errMsg += QStringLiteral("\n（已自动清理前序对话残留截图，重新发送即可使用当前模型继续对话。）");
+            }
+            else if (effectiveHasImages)
+            {
+                errMsg = MultimodalMessageCodec::appendVisionUnsupportedHintIfRelevant(
+                    response.httpStatus,
+                    errMsg,
+                    config);
+            }
+            window->showBubbleMessage(errMsg);
         });
 
     return true;
@@ -1947,6 +2532,7 @@ void PetWindow::cancelActiveAIRequest()
     if (m_webChatManager && m_webChatManager->isBusy())
     {
         m_webChatManager->cancel();
+        cancelStreamingChat();
         showBubbleMessage(QStringLiteral("联网请求已取消。"));
         playState(QStringLiteral("idle"), false);
         return;
@@ -2151,7 +2737,8 @@ void PetWindow::flushStreamingBubble(bool finalUpdate)
         bubbleAnchorPosition(),
         finalUpdate ? 10000 : 0,
         true,
-        true);
+        true,
+        ChatBubble::BubblePriority::UserChat);
 }
 
 void PetWindow::finishStreamingChat()
@@ -2189,21 +2776,105 @@ void PetWindow::resetBubbleAutoHideTimer()
     }
 }
 
-QPoint PetWindow::chatInputAnchorPosition() const
+QPoint PetWindow::resolveChatInputBottomLeftAnchor(QRect *availableRectOut) const
 {
-    return frameGeometry().topLeft() + QPoint(width() / 2, height() / 2 + ChatInputLowerOffsetY);
+    const int dialogW = m_chatInputDialog ? qMax(100, m_chatInputDialog->width()) : 580;
+    const int dialogH = m_chatInputDialog ? qMax(60, m_chatInputDialog->height()) : 74;
+
+    if (m_appConfig.hasChatInputPosition)
+    {
+        const QPoint probePoint(
+            m_appConfig.chatInputPosition.x() + qMin(120, dialogW / 2),
+            m_appConfig.chatInputPosition.y() - qMin(30, dialogH / 2));
+        for (QScreen *screen : QGuiApplication::screens())
+        {
+            if (screen == nullptr)
+            {
+                continue;
+            }
+            const QRect avail = screen->availableGeometry();
+            if (avail.adjusted(-32, -32, 32, 32).contains(probePoint))
+            {
+                if (availableRectOut != nullptr)
+                {
+                    *availableRectOut = avail;
+                }
+                return m_appConfig.chatInputPosition;
+            }
+        }
+    }
+
+    QScreen *screen = screenForPopup(this);
+    if (screen == nullptr)
+    {
+        if (availableRectOut != nullptr)
+        {
+            *availableRectOut = QRect();
+        }
+        return frameGeometry().topLeft() + QPoint(width() / 2 - dialogW / 2, height() / 2 + dialogH);
+    }
+
+    const QRect avail = screen->availableGeometry();
+    if (availableRectOut != nullptr)
+    {
+        *availableRectOut = avail;
+    }
+
+    int x = avail.left() + qMax(0, (avail.width() - dialogW) / 2);
+    int bottomY = avail.bottom() - qRound(avail.height() * 0.22);
+
+    if (isVisible())
+    {
+        const QRect petRect = visiblePetGeometry().adjusted(-14, -14, 14, 14);
+        const QRect candidate(x, bottomY - dialogH, dialogW, dialogH);
+        if (candidate.intersects(petRect))
+        {
+            const int aboveBottomY = petRect.top() - 6;
+            const int belowBottomY = petRect.bottom() + dialogH + 6;
+            if (aboveBottomY - dialogH >= avail.top() + 8)
+            {
+                bottomY = aboveBottomY;
+            }
+            else if (belowBottomY <= avail.bottom() - 8)
+            {
+                bottomY = belowBottomY;
+            }
+            else
+            {
+                const int leftSpace = petRect.left() - avail.left();
+                const int rightSpace = avail.right() - petRect.right();
+                if (leftSpace >= dialogW + 8 || leftSpace >= rightSpace)
+                {
+                    x = qMax(avail.left() + 8, petRect.left() - dialogW - 8);
+                }
+                else
+                {
+                    x = qMin(avail.right() - dialogW - 7, petRect.right() + 8);
+                }
+            }
+        }
+    }
+
+    return QPoint(x, bottomY);
 }
 
 void PetWindow::hideEvent(QHideEvent *event)
 {
+    m_leftMousePressed = false;
+    m_dragMovedEnough = false;
+    m_ignoreNextLeftRelease = false;
+    if (m_transientCaptureHiding)
+    {
+        m_petView->effects().setPresented(false);
+        QWidget::hideEvent(event);
+        return;
+    }
+
     m_streamBubbleUpdateTimer.stop();
     stopAnimationPrewarm();
     m_pendingTapTimer.stop();
     m_startupGreetingTimer.stop();
     m_proactiveCareTimer.stop();
-    m_leftMousePressed = false;
-    m_dragMovedEnough = false;
-    m_ignoreNextLeftRelease = false;
     if (m_chatBubble)
     {
         m_chatBubble->hideBubble();
@@ -2258,6 +2929,66 @@ void PetWindow::showEvent(QShowEvent *event)
     // Also settle a lease released while hidden, including clear/dismiss paths
     // that have no remaining sessions to keep the periodic prune timer alive.
     syncExternalAgentPresentation(m_agentSessionRegistry.arbitrate(m_interactionClock.elapsed()), nullptr, false);
+}
+
+void PetWindow::dragEnterEvent(QDragEnterEvent *event)
+{
+    const QMimeData *mimeData = event != nullptr ? event->mimeData() : nullptr;
+    if (mimeData != nullptr && (mimeData->hasImage() || mimeData->hasUrls()))
+    {
+        event->acceptProposedAction();
+        return;
+    }
+
+    QWidget::dragEnterEvent(event);
+}
+
+void PetWindow::dropEvent(QDropEvent *event)
+{
+    const QMimeData *mimeData = event != nullptr ? event->mimeData() : nullptr;
+    if (mimeData == nullptr)
+    {
+        return;
+    }
+
+    if (hasActiveAIRequest() || isScreenCaptureBusy())
+    {
+        showPendingRequestBubble(QStringLiteral("当前有请求正在进行，请稍后再拖入图片。"));
+        event->acceptProposedAction();
+        return;
+    }
+
+    const int existingCount = m_chatInputDialog ? m_chatInputDialog->attachments().size() : 0;
+    const int remainingSlots = qMax(0, VisionAttachmentHelper::MaxAttachmentsPerMessage - existingCount);
+    if (remainingSlots == 0)
+    {
+        showBubbleMessage(QStringLiteral("输入框已附带 %1 张图片，请先发送或移除后再拖入。")
+            .arg(VisionAttachmentHelper::MaxAttachmentsPerMessage));
+        event->acceptProposedAction();
+        return;
+    }
+
+    QString warning;
+    const QVector<ChatAttachment> dropped = VisionAttachmentHelper::extractFromMimeData(
+        mimeData,
+        remainingSlots,
+        &warning);
+    if (dropped.isEmpty())
+    {
+        if (!warning.isEmpty())
+        {
+            showBubbleMessage(warning);
+        }
+        event->acceptProposedAction();
+        return;
+    }
+
+    if (m_chatInputDialog)
+    {
+        m_chatInputDialog->addAttachments(dropped, warning);
+    }
+    startChat();
+    event->acceptProposedAction();
 }
 
 void PetWindow::mouseDoubleClickEvent(QMouseEvent *event)
@@ -3068,6 +3799,7 @@ void PetWindow::unloadNonProtectedAnimationCache(const QString &reason)
         const qint64 freedBytes = iterator.value().estimatedMemoryBytes();
         iterator.value().unloadFrames();
         m_clipLastAccessSerial.remove(iterator.key());
+        m_animationPrewarmAttemptedStates.remove(iterator.key());
         Logger::info(QStringLiteral("Animation state unloaded: state=%1 reason=%2 freedMb=%3 cacheMb=%4 loadedStates=%5")
             .arg(iterator.key())
             .arg(reason)
@@ -3162,6 +3894,11 @@ bool PetWindow::isMicroInteractionBusy() const
         return true;
     }
 
+    if (m_chatBubble && m_chatBubble->hasVisiblePriorityAtLeast(ChatBubble::BubblePriority::AgentStatus))
+    {
+        return true;
+    }
+
     if (m_chatInputDialog && m_chatInputDialog->isVisible())
     {
         return true;
@@ -3181,13 +3918,45 @@ bool PetWindow::isMicroInteractionBusy() const
 void PetWindow::showMicroInteractionMessage(const QString &message, int durationMs)
 {
     const QString trimmed = message.trimmed();
-    if (trimmed.isEmpty() || !m_chatBubble)
+    if (trimmed.isEmpty() || !m_chatBubble || m_hasActiveTriggeredReminder)
     {
         return;
     }
 
+    m_chatBubble->showMessage(
+        trimmed,
+        bubbleAnchorPosition(),
+        durationMs,
+        false,
+        false,
+        ChatBubble::BubblePriority::MicroInteraction);
+}
+
+void PetWindow::showAgentFeedbackMessage(const QString &message, int durationMs)
+{
+    const QString trimmed = message.trimmed();
+    if (trimmed.isEmpty() || !m_chatBubble || m_hasActiveTriggeredReminder)
+    {
+        return;
+    }
+
+    if (m_chatBubble->hasVisiblePriorityAtLeast(ChatBubble::BubblePriority::Reminder))
+    {
+        return;
+    }
+
+    if (!hasActiveAIRequest() && !m_streamingChatActive)
+    {
+        m_chatBubble->hideBubble();
+    }
     hideReminderActions();
-    m_chatBubble->showMessage(trimmed, bubbleAnchorPosition(), durationMs, false, false);
+    m_chatBubble->showMessage(
+        trimmed,
+        bubbleAnchorPosition(),
+        durationMs,
+        false,
+        false,
+        ChatBubble::BubblePriority::AgentStatus);
 }
 
 void PetWindow::triggerPendingTapInteraction()
@@ -3309,6 +4078,15 @@ void PetWindow::checkProactiveCare()
     const qint64 nowMs = m_interactionClock.elapsed();
     const qint64 sedentaryIntervalMs =
         static_cast<qint64>(qBound(30, m_appConfig.sedentaryReminderMinutes, 180)) * 60 * 1000;
+    if (m_appConfig.enableAgentBridge && m_hasWorkingExternalSession)
+    {
+        if (nowMs - m_lastCareResetMs >= sedentaryIntervalMs)
+        {
+            m_pendingSedentaryCareAfterAgent = true;
+        }
+        return;
+    }
+
     if (nowMs - m_lastCareResetMs >= sedentaryIntervalMs)
     {
         const QString line = m_dialogueProvider.pickLine(
@@ -3356,8 +4134,36 @@ void PetWindow::checkProactiveCare()
     }
 }
 
+void PetWindow::refreshInstalledAgentSources()
+{
+    const QString bridgeExe = AgentHookManager::defaultBridgeExecutablePath();
+    struct TargetSpec
+    {
+        AgentHookTarget target;
+        const char *sourceId;
+    };
+    static constexpr TargetSpec specs[] = {
+        {AgentHookTarget::Codex, "codex"},
+        {AgentHookTarget::Antigravity, "antigravity"},
+        {AgentHookTarget::Dsh, "dsh"},
+    };
+
+    QStringList detected;
+    for (const TargetSpec &spec : specs)
+    {
+        const AgentHookStatus status = AgentHookManager::inspect(spec.target, bridgeExe);
+        if (status.state == AgentHookInstallState::Installed
+            || status.state == AgentHookInstallState::PathMismatch)
+        {
+            detected.append(QLatin1String(spec.sourceId));
+        }
+    }
+    m_installedAgentSources = detected;
+}
+
 void PetWindow::configureAgentBridge()
 {
+    refreshInstalledAgentSources();
     if (!m_appConfig.enableAgentBridge)
     {
         m_agentPruneTimer.stop();
@@ -3397,18 +4203,305 @@ void PetWindow::handleExternalAgentEvent(const AgentStatusEvent &event)
         return;
     }
 
+    if (update.session.state == AgentState::Working)
+    {
+        if (m_waveParticipatedSessionKeys.isEmpty())
+        {
+            m_waveStartedAtMs = nowMs;
+        }
+        m_waveParticipatedSessionKeys.insert(update.session.sessionKey);
+        const int stepCount = qMax(update.session.turnToolCount, static_cast<int>(update.session.activities.size()));
+        m_waveToolCountsBySession.insert(
+            update.session.sessionKey,
+            qMax(m_waveToolCountsBySession.value(update.session.sessionKey, 0), stepCount));
+    }
+    else if (m_waveParticipatedSessionKeys.contains(update.session.sessionKey))
+    {
+        const int stepCount = qMax(update.session.turnToolCount, static_cast<int>(update.session.activities.size()));
+        m_waveToolCountsBySession.insert(
+            update.session.sessionKey,
+            qMax(m_waveToolCountsBySession.value(update.session.sessionKey, 0), stepCount));
+    }
+
     const bool attention = update.session.state == AgentState::NeedsInput || update.session.state == AgentState::Error;
+    const bool notifyIndividualTransition =
+        m_appConfig.agentBubbleNotifyLevel == QStringLiteral("all")
+        && (update.session.state == AgentState::Working || update.session.state == AgentState::Done);
     const bool shouldNotifyTransition = update.stateChanged && !update.debounced
-        && ((update.overallStateChanged && update.session.state == update.arbitration.overallState) || attention);
+        && (attention
+            || notifyIndividualTransition
+            || (update.overallStateChanged && update.session.state == update.arbitration.overallState));
     syncExternalAgentPresentation(update.arbitration, &update.session, shouldNotifyTransition);
 }
 
 void PetWindow::pruneExpiredExternalAgentSessions()
 {
     const qint64 nowMs = m_interactionClock.elapsed();
+    if (m_hasWorkingExternalSession)
+    {
+        const QVector<AgentSessionSnapshot> currentActive = m_agentSessionRegistry.arbitrate(nowMs).activeSessions;
+        for (const AgentSessionSnapshot &session : currentActive)
+        {
+            if (session.state == AgentState::Working
+                && !session.hostPids.isEmpty()
+                && AgentWindowActivator::isSessionHostDefinitelyExited(session))
+            {
+                m_agentSessionRegistry.markHostExited(session.sessionKey, nowMs);
+            }
+        }
+    }
     m_agentSessionRegistry.pruneExpired(nowMs);
     const AgentArbitrationResult arbitration = m_agentSessionRegistry.arbitrate(nowMs);
     syncExternalAgentPresentation(arbitration, nullptr, false);
+}
+
+void PetWindow::pauseExternalAgentSession(const QString &sessionKey)
+{
+    const qint64 nowMs = m_interactionClock.elapsed();
+    AgentSessionSnapshot updated;
+    if (!m_agentSessionRegistry.markSessionPaused(sessionKey, nowMs, &updated))
+    {
+        return;
+    }
+
+    const AgentArbitrationResult arbitration = m_agentSessionRegistry.arbitrate(nowMs);
+    syncExternalAgentPresentation(arbitration, &updated, false);
+}
+
+void PetWindow::activateExternalAgentSession(const QString &sessionKey)
+{
+    AgentSessionSnapshot session;
+    if (!m_agentSessionRegistry.findSession(sessionKey, &session))
+    {
+        showAgentFeedbackMessage(QStringLiteral("该 Agent 对话已从当前记录中移除。"), 3000);
+        return;
+    }
+
+    const AgentWindowSwitchResult switchResult = AgentWindowActivator::activateSessionWindow(session);
+    if (switchResult.switched && switchResult.launchedOrTrayWoken && !switchResult.message.isEmpty())
+    {
+        showAgentFeedbackMessage(switchResult.message, 3200);
+    }
+    else if (!switchResult.switched && !switchResult.message.isEmpty())
+    {
+        showAgentFeedbackMessage(switchResult.message, 4000);
+    }
+}
+
+void PetWindow::activateExternalAgentSource(const QString &source)
+{
+    const qint64 nowMs = m_interactionClock.elapsed();
+    AgentSessionSnapshot session;
+    if (!m_agentSessionRegistry.findBestSessionForSource(source, nowMs, &session))
+    {
+        session.source = AgentStatusCodec::normalizeSource(source);
+    }
+
+    const AgentWindowSwitchResult switchResult = AgentWindowActivator::activateSessionWindow(session);
+    if (switchResult.switched && switchResult.launchedOrTrayWoken && !switchResult.message.isEmpty())
+    {
+        showAgentFeedbackMessage(switchResult.message, 3200);
+    }
+    else if (!switchResult.switched && !switchResult.message.isEmpty())
+    {
+        showAgentFeedbackMessage(switchResult.message, 4000);
+    }
+}
+
+void PetWindow::captureRegionAndActivateSession(const QString &sessionKey)
+{
+    AgentSessionSnapshot session;
+    if (!m_agentSessionRegistry.findSession(sessionKey, &session))
+    {
+        showAgentFeedbackMessage(QStringLiteral("该 Agent 对话已从当前记录中移除。"), 3000);
+        return;
+    }
+
+    captureRegionAndActivateAgent(session);
+}
+
+void PetWindow::captureRegionAndActivateSource(const QString &source)
+{
+    const qint64 nowMs = m_interactionClock.elapsed();
+    AgentSessionSnapshot session;
+    if (!m_agentSessionRegistry.findBestSessionForSource(source, nowMs, &session))
+    {
+        session.source = AgentStatusCodec::normalizeSource(source);
+    }
+
+    captureRegionAndActivateAgent(session);
+}
+
+void PetWindow::captureRegionAndActivateAgent(const AgentSessionSnapshot &targetSession)
+{
+    if (!m_screenCaptureController || isScreenCaptureBusy())
+    {
+        showAgentFeedbackMessage(QStringLiteral("当前正在截屏，请先完成或取消当前操作。"), 3000);
+        return;
+    }
+
+    if (m_agentStatusBar)
+    {
+        m_agentStatusBar->hideDetailPopup();
+    }
+
+    const bool petWasHidden = !isVisible();
+    const QVector<QWidget *> windowsToHide = {
+        this,
+        m_chatBubble.get(),
+        m_agentStatusBar.get(),
+        m_chatInputDialog.get(),
+        m_chatHistoryPanel.get(),
+        m_reminderActionPanel.get(),
+    };
+
+    QPointer<PetWindow> window(this);
+    m_screenCaptureController->captureRegion(
+        windowsToHide,
+        [window]() {
+            if (!window.isNull())
+            {
+                window->m_transientCaptureHiding = true;
+                if (window->m_chatInputDialog)
+                {
+                    window->m_chatInputDialog->setCaptureSuspended(true);
+                }
+            }
+        },
+        [window, petWasHidden, targetSession](const ScreenCaptureResult &result) {
+            if (window.isNull())
+            {
+                return;
+            }
+
+            window->m_transientCaptureHiding = false;
+            if (window->m_chatInputDialog)
+            {
+                window->m_chatInputDialog->setCaptureSuspended(false);
+            }
+
+            if (!petWasHidden && !window->isVisible())
+            {
+                window->show();
+                window->resumeAnimation();
+            }
+
+            if (!result.captured)
+            {
+                if (!result.canceled && !result.errorMessage.isEmpty())
+                {
+                    if (petWasHidden)
+                    {
+                        window->activateFromExternalInstance();
+                    }
+                    window->showBubbleMessage(result.errorMessage);
+                }
+                return;
+            }
+
+            QImage capturedImage;
+            if (!capturedImage.loadFromData(result.attachment.data) || capturedImage.isNull())
+            {
+                window->showAgentFeedbackMessage(QStringLiteral("截图解码失败，未能复制到剪贴板。"), 3500);
+                return;
+            }
+
+            if (QClipboard *clipboard = QGuiApplication::clipboard())
+            {
+                clipboard->setImage(capturedImage);
+            }
+
+            QTimer::singleShot(30, window.data(), [window, targetSession]() {
+                if (window.isNull())
+                {
+                    return;
+                }
+
+                const AgentWindowSwitchResult switchResult = AgentWindowActivator::activateSessionWindow(targetSession, true);
+                const QString label = AgentStatusCodec::sourceDisplayLabel(targetSession.source);
+                if (switchResult.switched && switchResult.targetWindowHandle != 0)
+                {
+                    const int pasteDelayMs = switchResult.restoredFromMinimized ? 180 : 100;
+                    const quintptr targetHwnd = switchResult.targetWindowHandle;
+                    QTimer::singleShot(pasteDelayMs, window.data(), [window, targetHwnd, label]() {
+                        if (window.isNull())
+                        {
+                            return;
+                        }
+
+                        if (AgentWindowActivator::sendCtrlVPasteToWindow(targetHwnd))
+                        {
+                            window->showAgentFeedbackMessage(
+                                QStringLiteral("已切回 %1 并自动粘贴截图（剪贴板已保留备份）。").arg(label),
+                                3800);
+                        }
+                        else
+                        {
+                            window->showAgentFeedbackMessage(
+                                QStringLiteral("已复制截图到剪贴板并切回 %1（按 Ctrl+V 即可粘贴）。").arg(label),
+                                4000);
+                        }
+                    });
+                }
+                else if (switchResult.switched && switchResult.launchedOrTrayWoken)
+                {
+                    window->showAgentFeedbackMessage(
+                        QStringLiteral("%1 正在显示中，截图已复制（就绪后将尝试自动粘贴）…").arg(label),
+                        2500);
+                    auto pollPtr = std::make_shared<std::function<void(int)>>();
+                    *pollPtr = [window, targetSession, label, pollPtr](int remainingAttempts) {
+                        if (window.isNull())
+                        {
+                            return;
+                        }
+                        const AgentWindowSwitchResult pollResult =
+                            AgentWindowActivator::activateSessionWindow(targetSession, false);
+                        if (pollResult.switched && pollResult.targetWindowHandle != 0)
+                        {
+                            const quintptr targetHwnd = pollResult.targetWindowHandle;
+                            QTimer::singleShot(140, window.data(), [window, targetHwnd, label]() {
+                                if (window.isNull())
+                                {
+                                    return;
+                                }
+                                if (AgentWindowActivator::sendCtrlVPasteToWindow(targetHwnd))
+                                {
+                                    window->showAgentFeedbackMessage(
+                                        QStringLiteral("已唤起 %1 并自动粘贴截图（剪贴板已保留备份）。").arg(label),
+                                        3800);
+                                }
+                                else
+                                {
+                                    window->showAgentFeedbackMessage(
+                                        QStringLiteral("已唤起 %1，请点击输入框按 Ctrl+V 粘贴截图。").arg(label),
+                                        4000);
+                                }
+                            });
+                            return;
+                        }
+                        if (remainingAttempts <= 1)
+                        {
+                            window->showAgentFeedbackMessage(
+                                QStringLiteral("正在打开 %1，截图已保存在剪贴板（窗口就绪后按 Ctrl+V 即可粘贴）。").arg(label),
+                                4500);
+                            return;
+                        }
+                        QTimer::singleShot(160, window.data(), [pollPtr, remainingAttempts]() {
+                            (*pollPtr)(remainingAttempts - 1);
+                        });
+                    };
+                    QTimer::singleShot(160, window.data(), [pollPtr]() {
+                        (*pollPtr)(9);
+                    });
+                }
+                else
+                {
+                    window->showAgentFeedbackMessage(
+                        QStringLiteral("已复制截图到剪贴板，请手动打开 %1 按 Ctrl+V 粘贴。").arg(label),
+                        4500);
+                }
+            });
+        });
 }
 
 void PetWindow::dismissExternalAgentSession(const QString &sessionKey)
@@ -3427,6 +4520,9 @@ void PetWindow::clearExternalAgentSessions()
 {
     m_agentSessionRegistry.clear();
     m_agentPruneTimer.stop();
+    m_waveParticipatedSessionKeys.clear();
+    m_waveToolCountsBySession.clear();
+    m_waveStartedAtMs = 0;
     const AgentArbitrationResult emptyArbitration;
     syncExternalAgentPresentation(emptyArbitration, nullptr, false);
 }
@@ -3455,8 +4551,14 @@ void PetWindow::syncExternalAgentPresentation(
 
     if (m_agentStatusBar)
     {
-        if (m_appConfig.enableAgentBridge && m_appConfig.showAgentStatusBar && isVisible() && !arbitration.visibleSessions.isEmpty())
+        const bool wantPinned = m_appConfig.enableAgentBridge
+            && m_appConfig.showAgentStatusBar
+            && m_appConfig.pinAgentStatusBar
+            && !m_installedAgentSources.isEmpty();
+        if (m_appConfig.enableAgentBridge && m_appConfig.showAgentStatusBar && isVisible()
+            && (!arbitration.visibleSessions.isEmpty() || wantPinned))
         {
+            m_agentStatusBar->setPinnedSources(m_installedAgentSources, m_appConfig.pinAgentStatusBar);
             updateAgentStatusBarPosition();
             m_agentStatusBar->setSessions(arbitration.visibleSessions, nowMs);
         }
@@ -3495,8 +4597,52 @@ void PetWindow::syncExternalAgentPresentation(
     }
     syncBadgeLogicalState();
 
+    QString waveSummaryText;
+    if (!m_hasWorkingExternalSession && !m_waveParticipatedSessionKeys.isEmpty())
+    {
+        const bool allFinishedNormally = transitionSession != nullptr
+            && transitionSession->state == AgentState::Done
+            && m_activeExternalAgentState == AgentState::Done
+            && m_waveParticipatedSessionKeys.size() >= 2;
+        if (allFinishedNormally)
+        {
+            int totalSteps = 0;
+            for (const QString &waveKey : m_waveParticipatedSessionKeys)
+            {
+                totalSteps += m_waveToolCountsBySession.value(waveKey, 0);
+            }
+            const qint64 elapsedSecs = (m_waveStartedAtMs > 0 && nowMs >= m_waveStartedAtMs)
+                ? ((nowMs - m_waveStartedAtMs) / 1000)
+                : 0;
+            const QString durationLabel = elapsedSecs < 60
+                ? QStringLiteral("%1 秒").arg(elapsedSecs)
+                : QStringLiteral("%1 分 %2 秒").arg(elapsedSecs / 60).arg(elapsedSecs % 60);
+            waveSummaryText = QStringLiteral("本波 %1 个并行任务已全部完成（共 %2 步，用时 %3）")
+                .arg(m_waveParticipatedSessionKeys.size())
+                .arg(totalSteps)
+                .arg(durationLabel);
+        }
+        m_waveParticipatedSessionKeys.clear();
+        m_waveToolCountsBySession.clear();
+        m_waveStartedAtMs = 0;
+    }
+
+    QString deferredCareLine;
+    if (!m_hasWorkingExternalSession && m_pendingSedentaryCareAfterAgent && !localBlocked && isVisible())
+    {
+        m_pendingSedentaryCareAfterAgent = false;
+        m_lastCareResetMs = nowMs;
+        deferredCareLine = m_dialogueProvider.pickLine(
+            m_characterPackage.dialogues,
+            CharacterDialogueScene::Sedentary);
+    }
+
     if (!stateTransitioned || transitionSession == nullptr || !m_appConfig.enableAgentBridge)
     {
+        if (!deferredCareLine.isEmpty())
+        {
+            showMicroInteractionMessage(deferredCareLine, 5500);
+        }
         return;
     }
 
@@ -3507,6 +4653,10 @@ void PetWindow::syncExternalAgentPresentation(
     const bool isWorkingState = transitionedState == AgentState::Working;
     if (!isAttentionState && !isDoneState && !isWorkingState)
     {
+        if (!deferredCareLine.isEmpty())
+        {
+            showMicroInteractionMessage(deferredCareLine, 5500);
+        }
         return;
     }
 
@@ -3536,6 +4686,10 @@ void PetWindow::syncExternalAgentPresentation(
         || (level == QStringLiteral("attention") && isAttentionState);
     if (!allowBubble)
     {
+        if (!deferredCareLine.isEmpty())
+        {
+            showMicroInteractionMessage(deferredCareLine, 5500);
+        }
         return;
     }
 
@@ -3560,6 +4714,17 @@ void PetWindow::syncExternalAgentPresentation(
         detailTag += QStringLiteral(" · ") + transitionSession->workspace;
     }
     detailTag += QStringLiteral(" · ") + AgentStatusCodec::stateDisplayText(transitionedState);
+    if (isDoneState && m_hasWorkingExternalSession)
+    {
+        const int runningCount = std::count_if(
+            arbitration.activeSessions.cbegin(),
+            arbitration.activeSessions.cend(),
+            [](const AgentSessionSnapshot &session) { return session.state == AgentState::Working; });
+        if (runningCount > 0)
+        {
+            detailTag += QStringLiteral("（另有 %1 个任务运行中）").arg(runningCount);
+        }
+    }
     if (!transitionSession->summary.isEmpty())
     {
         detailTag += QStringLiteral("：") + transitionSession->summary;
@@ -3573,8 +4738,36 @@ void PetWindow::syncExternalAgentPresentation(
     {
         bubbleText = detailTag;
     }
+    if (!waveSummaryText.isEmpty())
+    {
+        bubbleText += QStringLiteral("\n") + waveSummaryText;
+    }
+    if (!deferredCareLine.isEmpty())
+    {
+        bubbleText += QStringLiteral("\n") + deferredCareLine;
+    }
 
-    showMicroInteractionMessage(bubbleText, isAttentionState ? 6500 : 5000);
+    if (m_chatBubble)
+    {
+        if (m_chatBubble->hasVisiblePriorityAtLeast(ChatBubble::BubblePriority::UserChat))
+        {
+            return;
+        }
+        QUrl focusUrl;
+        focusUrl.setScheme(QStringLiteral("stellarpet"));
+        focusUrl.setHost(QStringLiteral("focus-agent"));
+        QUrlQuery query;
+        query.addQueryItem(QStringLiteral("key"), transitionSession->sessionKey);
+        focusUrl.setQuery(query);
+        hideReminderActions();
+        m_chatBubble->showActionableMessage(
+            bubbleText,
+            QStringLiteral("[切回窗口 ↗]"),
+            focusUrl,
+            bubbleAnchorPosition(),
+            isAttentionState ? 6500 : 5500,
+            ChatBubble::BubblePriority::AgentStatus);
+    }
 }
 
 void PetWindow::updateAgentStatusBarPosition()
@@ -3606,7 +4799,7 @@ void PetWindow::setDisplayImage(const QString &imagePath, bool centerWindow)
     QPixmap pixmap(imagePath);
     if (pixmap.isNull())
     {
-        m_petView->showFallbackText(QStringLiteral("QtDesktopPet"));
+        m_petView->showFallbackText(QStringLiteral("StellarPet"));
         resize(240, 160);
         return;
     }

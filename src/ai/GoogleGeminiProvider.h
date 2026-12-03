@@ -2,6 +2,7 @@
 
 #include "LLMProvider.h"
 #include "../config/AIConfig.h"
+#include "../web/WebProtocolCodec.h"
 
 #include <QByteArray>
 #include <QJsonObject>
@@ -39,7 +40,7 @@ private:
     void handleStreamReadyRead();
     void processStreamBuffer();
     bool handleStreamPayload(const QByteArray &payload);
-    ChatResponse finishStreamingResponse(QNetworkReply *reply, const QByteArray &body) const;
+    ChatResponse finishStreamingResponse(QNetworkReply *reply, const QByteArray &body);
     void finishWithError(const QString &message, int httpStatus = 0);
     void clearReply();
 
@@ -51,9 +52,13 @@ private:
     QTimer m_timeoutTimer;
     ResponseCallback m_callback;
     StreamCallback m_streamCallback;
+    WebProtocolCodec::LeadingThinkStreamFilter m_thinkFilter;
     QByteArray m_streamBuffer;
     QByteArray m_streamRawBody;
     QString m_streamedContent;
+    QString m_streamFinishReason;
+    QString m_streamBlockReason;
     bool m_streaming = false;
     bool m_streamDone = false;
+    bool m_sawSseData = false;
 };

@@ -34,13 +34,13 @@ TrayController::TrayController(PetWindow *petWindow)
     : m_petWindow(petWindow)
 {
     m_trayIcon.setIcon(loadTrayIcon());
-    m_trayIcon.setToolTip(QStringLiteral("QtDesktopPet"));
+    m_trayIcon.setToolTip(QStringLiteral("StellarPet"));
 
     createMenu();
     m_trayIcon.setContextMenu(&m_menu);
 
     QObject::connect(&m_trayIcon, &QSystemTrayIcon::activated, [this](QSystemTrayIcon::ActivationReason reason) {
-        if (reason == QSystemTrayIcon::Trigger || reason == QSystemTrayIcon::DoubleClick)
+        if (reason == QSystemTrayIcon::Trigger)
         {
             togglePetWindowVisibility();
         }

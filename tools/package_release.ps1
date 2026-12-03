@@ -42,7 +42,7 @@ function Read-ProjectVersion {
 
     $cmakeFile = Join-Path $RepoRoot "CMakeLists.txt"
     $content = Get-Content -LiteralPath $cmakeFile -Raw
-    $match = [regex]::Match($content, 'project\s*\(\s*QtDesktopPet\s+VERSION\s+([0-9]+(?:\.[0-9]+){1,3})')
+    $match = [regex]::Match($content, 'project\s*\(\s*StellarPet\s+VERSION\s+([0-9]+(?:\.[0-9]+){1,3})')
     if ($match.Success) {
         return $match.Groups[1].Value
     }
@@ -199,10 +199,10 @@ function Resolve-DefaultInstallerWorkOutputDir {
 
     $driveRoot = [System.IO.Path]::GetPathRoot([System.IO.Path]::GetFullPath($RepoRoot))
     if ([string]::IsNullOrWhiteSpace($driveRoot)) {
-        return [System.IO.Path]::GetFullPath("QtDesktopPetInstallerOutput")
+        return [System.IO.Path]::GetFullPath("StellarPetInstallerOutput")
     }
 
-    return [System.IO.Path]::GetFullPath((Join-Path $driveRoot "QtDesktopPetInstallerOutput"))
+    return [System.IO.Path]::GetFullPath((Join-Path $driveRoot "StellarPetInstallerOutput"))
 }
 
 function Assert-RequiredPath {
@@ -271,7 +271,7 @@ function Invoke-CheckedProcess {
 $repoRoot = Resolve-RepoRoot
 $resolvedExePath = Resolve-FullPath -Path $ExePath -BasePath $repoRoot
 if ([string]::IsNullOrWhiteSpace($BridgeExePath)) {
-    $resolvedBridgeExePath = Join-Path (Split-Path -Parent $resolvedExePath) "QtDesktopPetBridge.exe"
+    $resolvedBridgeExePath = Join-Path (Split-Path -Parent $resolvedExePath) "StellarPetBridge.exe"
 } else {
     $resolvedBridgeExePath = Resolve-FullPath -Path $BridgeExePath -BasePath $repoRoot
 }
@@ -281,11 +281,11 @@ if ([string]::IsNullOrWhiteSpace($Version)) {
 }
 Assert-VersionSegment -Value $Version
 
-$packageName = "QtDesktopPet-$Version-windows-x64"
+$packageName = "StellarPet-$Version-windows-x64"
 $packageRoot = Join-Path $resolvedOutputRoot $packageName
 $installerFileName = "$packageName-setup.exe"
-$targetExePath = Join-Path $packageRoot "QtDesktopPet.exe"
-$targetBridgeExePath = Join-Path $packageRoot "QtDesktopPetBridge.exe"
+$targetExePath = Join-Path $packageRoot "StellarPet.exe"
+$targetBridgeExePath = Join-Path $packageRoot "StellarPetBridge.exe"
 $resourcesRoot = Join-Path $repoRoot "resources"
 $charactersRoot = Join-Path $resourcesRoot "characters"
 $iconsRoot = Join-Path $resourcesRoot "icons"
@@ -295,10 +295,10 @@ $readmePath = Join-Path $repoRoot "README.md"
 $userGuidePath = Join-Path $repoRoot "使用说明.md"
 $agentExamplesRoot = Join-Path $repoRoot "examples\agent_bridge"
 $verifyScriptPath = Join-Path $repoRoot "tools\verify_release.ps1"
-$installerScriptPath = Join-Path $repoRoot "installer\QtDesktopPet.iss"
+$installerScriptPath = Join-Path $repoRoot "installer\StellarPet.iss"
 
-Assert-RequiredPath -Path $resolvedExePath -Description "QtDesktopPet.exe"
-Assert-RequiredPath -Path $resolvedBridgeExePath -Description "QtDesktopPetBridge.exe (build target QtDesktopPetBridge or pass -BridgeExePath)"
+Assert-RequiredPath -Path $resolvedExePath -Description "StellarPet.exe"
+Assert-RequiredPath -Path $resolvedBridgeExePath -Description "StellarPetBridge.exe (build target StellarPetBridge or pass -BridgeExePath)"
 Assert-RequiredPath -Path (Join-Path $charactersRoot "shiroko\character.json") -Description "Default character package"
 Assert-RequiredPath -Path (Join-Path $iconsRoot "app_icon.ico") -Description "Application icon"
 Assert-RequiredPath -Path (Join-Path $soundsRoot "reminders\reminder_default.wav") -Description "Default reminder sound"
@@ -397,12 +397,12 @@ if ($isMsvcDeployment) {
 
 $manifestPath = Join-Path $packageRoot "package_manifest.txt"
 @(
-    "QtDesktopPet release package",
+    "StellarPet release package",
     "Version: $Version",
     "CreatedUtc: $((Get-Date).ToUniversalTime().ToString("o"))",
     "SourceExeSHA256: $((Get-FileHash -LiteralPath $resolvedExePath -Algorithm SHA256).Hash)",
     "SourceBridgeExeSHA256: $((Get-FileHash -LiteralPath $resolvedBridgeExePath -Algorithm SHA256).Hash)",
-    "Includes: QtDesktopPet.exe, QtDesktopPetBridge.exe, Qt/compiler runtime, Qt plugins including qwebp and video backends, resources, examples/agent_bridge, examples/character_webp, examples/character_alpha_video, third_party/webp notices/sources/recipe, offline user guide, deployment-report.json, LICENSE, README.md",
+    "Includes: StellarPet.exe, StellarPetBridge.exe, Qt/compiler runtime, Qt plugins including qwebp and video backends, resources, examples/agent_bridge, examples/character_webp, examples/character_alpha_video, third_party/webp notices/sources/recipe, offline user guide, deployment-report.json, LICENSE, README.md",
     "Excludes: developer tools, internal docs, reports, build, dist, .git, personal Agent configurations",
     "External Agent clients are installed separately; the DSH plugin uses its host's Node runtime.",
     "Verification: app-local normal/delay imports, x64 binaries, one Qt version, required plugins/assets, WebP dependency hashes and actual EXE WebP/H.264 alpha-video decoding plus bridge startup with empty PATH.",

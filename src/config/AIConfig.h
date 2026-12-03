@@ -17,7 +17,7 @@ struct AIConfig
     bool stream = false;
     int timeoutMs = 60000;
     double temperature = 0.7;
-    int maxTokens = 1024;
+    int maxTokens = 8192;
 };
 
 struct AIConfigStore

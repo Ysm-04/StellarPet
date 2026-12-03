@@ -7,6 +7,8 @@ struct AppConfig
 {
     QPoint windowPosition = QPoint(100, 100);
     bool hasWindowPosition = false;
+    QPoint chatInputPosition;
+    bool hasChatInputPosition = false;
     bool alwaysOnTop = true;
     bool launchAtStartup = false;
     double scale = 1.0;
@@ -37,6 +39,12 @@ struct AppConfig
     int sedentaryReminderMinutes = 60;
     bool enableAgentBridge = true;
     bool showAgentStatusBar = true;
+    bool pinAgentStatusBar = false;
     QString agentBubbleNotifyLevel = QStringLiteral("attention");
     bool agentAlertSoundEnabled = false;
+    bool enableGlobalShortcuts = true;
+    QString toggleChatShortcut = QStringLiteral("Alt+Q");
+    QString captureScreenShortcut = QStringLiteral("Alt+S");
+    QString visionProviderMode = QStringLiteral("follow");
+    QString visionModelOverride;
 };

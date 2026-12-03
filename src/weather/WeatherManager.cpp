@@ -580,7 +580,11 @@ void WeatherManager::startRequest(
     clearReply();
 
     QNetworkRequest request(url);
-    request.setRawHeader("User-Agent", "QtDesktopPet/0.2 (+https://github.com/Ysm-04/DesktopPet)");
+#ifdef PET_VERSION
+    request.setRawHeader("User-Agent", "StellarPet/" PET_VERSION " (+https://github.com/Ysm-04/StellarPet)");
+#else
+    request.setRawHeader("User-Agent", "StellarPet/0.4 (+https://github.com/Ysm-04/StellarPet)");
+#endif
     request.setRawHeader("Accept", "application/json");
     request.setAttribute(QNetworkRequest::RedirectPolicyAttribute, QNetworkRequest::NoLessSafeRedirectPolicy);
 

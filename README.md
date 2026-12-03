@@ -1,8 +1,8 @@
 # StellarPet
 
-当前版本：**v0.3.1**。安装器、便携版和独立角色工坊分别提供完整运行依赖。
+当前版本：**v0.4.0**。安装器、便携版和独立角色工坊分别提供完整运行依赖。
 
-**StellarPet**（原 *QtDesktopPet*）是一款基于 **C++17 / Qt 6** 原生构建的轻量 Windows AI 桌面伙伴，也是专为 **Codex、Google Antigravity、DeepSeek Harness（DSH）** 等编程 Agent 打造的**桌面实时状态副屏**。多 Agent 并行工作时，桌宠通过底部胶囊、分层活动面板与角色神态气泡，实时同步命令进展、待确认、暂停、完成与异常提醒；日常陪伴中则提供多服务商 AI 对话与本地长期记忆、AI 原生联网、本地提醒、多源天气，以及支持 PNG / Animated WebP / 透明视频角色包与独立角色工坊的完整创作链路。
+**StellarPet**（原 *QtDesktopPet*）是一款基于 **C++17 / Qt 6** 原生构建的轻量 Windows AI 桌面伙伴，也是专为 **Codex、Google Antigravity、DeepSeek Harness（DSH）** 等编程 Agent 打造的**桌面实时状态副屏**。多 Agent 并行工作时，桌宠通过底部胶囊、分层活动面板与角色神态气泡，实时同步命令进展、权限待确认、暂停与异常提醒；日常陪伴中则提供全局框选识屏、多模态对话与长期记忆、AI 原生联网、本地提醒、多源天气，以及支持 PNG / Animated WebP / 透明视频角色包与独立角色工坊的完整创作链路。
 
 > 当前项目仍在持续完善。角色素材、图标和音效的授权独立于源码许可证，再分发前请确认对应权限。
 
@@ -20,13 +20,14 @@
 - 兼容 v1 PNG 与 v2 PNG、动态 WebP、透明视频角色包，支持待机、说话、思考、睡眠、开心、拖拽、异常等状态。
 - 角色包导入、切换、导出和用户角色目录管理；支持角色包内置专属人设（`persona`）与 13 组零 Token 互动/关怀/Agent 状态台词，切换角色时自动隔离多轮上下文避免串台。
 - AI 对话：兼容 OpenAI 的接口、Google Gemini、DeepSeek 和自定义服务商；支持流式输出、取消请求、对话历史按需检索召回与本地长期记忆（自动提炼及手动管理），在 Windows 上使用 DPAPI 加密保存 API 密钥。
+- 桌面识屏与全局呼出：支持全局快捷键（默认 `Alt+Q` 呼出/收起对话、`Alt+S` 区域框选识屏，可在设置页自定义及检测冲突）、右键「框选识屏 / 截取当前屏」、剪贴板 `Ctrl+V` 贴图与拖拽图片到桌宠或输入框（单次最多 3 张，自动压缩，近 5 轮对话内最多自动保留 4 张视觉上下文图片，落盘历史自动剥离 Base64，支持与联网模式组合及单独指定识屏视觉服务商/模型）。
 - AI 原生联网：支持 OpenAI 搜索工具、Google 搜索增强及 DeepSeek 官方联网工具；中转站可手动选择协议，并测试是否真正触发服务端搜索。
 - 本地提醒：一次性或每天、每周、每月重复提醒，支持音效导入与试听；桌宠隐藏或 AI 忙碌时使用系统通知。
 - 天气查询：天气预报、城市名解析、默认城市及公网 IP 定位回退，支持数据源故障切换和定位缓存。
 - 多 Agent 状态联动：
-  - 通过本地命名管道 `QtDesktopPet.AgentStatus.v1` 和桥接程序 `QtDesktopPetBridge.exe` 接入 Codex、Antigravity、DSH 或自定义命令行工具。
-  - 每种 Agent 一个胶囊，详情按「Agent → 对话 → 命令与工具活动」分层；支持展开全部、隐藏对话、清理已结束记录，并保持折叠和滚动位置。
-  - 可选择气泡等级和提示音；只展示上报状态，不向 Agent 下发任务或代替用户审批权限。
+  - 通过本地命名管道 `StellarPet.AgentStatus.v1` 和桥接程序 `StellarPetBridge.exe` 接入 Codex（12 事件全生命周期覆盖 + 静默记忆线程过滤）、Antigravity（5 事件 + `ask_question` 提问保持与超限错误识别）、DSH（工具/压缩/重试与全终止原因覆盖，自动过滤本地 UI 命令噪声）或自定义命令行工具。
+  - 每种 Agent 一个胶囊，详情按「Agent → 对话 → 工具活动」分层展示单轮步数与耗时（纯思考阶段直观显示「思考中」），区分细分活动类别（命令/网页/子代理/压缩/规划/MCP等）；将手动暂停独立归为「已暂停」（不误报「待确认」），并在检测到宿主客户端彻底关闭后立即自动收起结束；支持双击胶囊/对话、右键菜单或点击通知气泡 `[切回窗口 ↗]` 一键切回原客户端窗口——**若对方最小化藏在系统托盘或尚未启动，会自动从后台唤起或打开客户端**（含「框选截图并切回此 Agent」，自动复制并安全粘贴截图到对方输入框）；提供**「常驻显示已接入的 Agent 胶囊」**可选开关（默认按需浮现，可在设置页或胶囊右键随时切换常驻待命 Dock）；多 Agent 并行全部收工时播报汇总战报，运行期间自动暂缓久坐打扰并在结束后顺带提醒；气泡支持多屏边界钳制与优先级防覆盖保护。
+  - 可选择气泡等级（支持「全部状态跃迁」下多 Agent 并行独立弹出开始/完成气泡）和提示音；只展示上报状态与辅助切回窗口，不向 Agent 下发任务或代替用户审批权限。
 - 可选角色轻动效：呼吸、有限拖拽摆动、专用静态闭眼帧和状态角标，提供标准与低功耗两种运行模式。
 - 独立角色工坊：将 PNG 序列、透明原片或绿幕素材转换为动态 WebP、透明视频或单 PNG 角色，支持首帧对照、生成队列和取消。
 - Windows 发布打包脚本及简体中文安装器。
@@ -37,9 +38,9 @@
 
 | 文件 | 用途 |
 | --- | --- |
-| `QtDesktopPet-0.3.1-windows-x64-setup.exe` | 安装版，按向导安装桌宠 |
-| `QtDesktopPet-0.3.1-windows-x64.zip` | 便携版，完整解压后运行 `QtDesktopPet.exe` |
-| `QtDesktopPet-CharacterStudio-0.3.1-windows-x64.zip` | 独立角色工坊，供制作或转换角色素材使用 |
+| `StellarPet-0.4.0-windows-x64-setup.exe` | 安装版，按向导安装桌宠 |
+| `StellarPet-0.4.0-windows-x64.zip` | 便携版，完整解压后运行 `StellarPet.exe` |
+| `StellarPet-CharacterStudio-0.4.0-windows-x64.zip` | 独立角色工坊，供制作或转换角色素材使用 |
 | `SHA256SUMS.txt` | 下载文件的 SHA256 校验值 |
 
 发布包自带运行库和插件，**无需安装 Qt、Visual Studio、CMake、Python、FFmpeg 或单独的 Node.js**。外部 Agent 客户端需自行安装和配置。不要在压缩包内直接运行程序，也不要只复制单个 EXE。
@@ -48,14 +49,14 @@
 
 ## 可选扩展角色包
 
-为主安装包保持轻量，程序默认仅内置 `shiroko` 角色。如希望体验更多风格角色，可在 **[可选角色扩展包发布页（`character-packs`）](https://github.com/Ysm-04/StellarPet/releases/tag/character-packs)** 按需下载（推荐配合 **StellarPet v0.3.1+** 使用）：
+为主安装包保持轻量，程序默认仅内置 `shiroko` 角色。如希望体验更多风格角色，可在 **[可选角色扩展包发布页（`character-packs`）](https://github.com/Ysm-04/StellarPet/releases/tag/character-packs)** 按需下载（推荐配合 **StellarPet v0.4.0+** 使用）：
 
 | 角色包 | 压缩包 | 风格与媒体配置 |
 | --- | --- | --- |
-| **Gemini** | `QtDesktopPet-Character-gemini-1.0.0.zip` | 四芒星猫耳异色瞳少女；单帧安静待机 + 微呼吸 + 6 组无损 Animated WebP 状态、专属人设与 13 组离线台词 |
-| **DeepSeek** | `QtDesktopPet-Character-deepseek-1.0.0.zip` | 深蓝女仆鲸鱼娘（大肥鱼）；单帧安静待机 + `4.5–9s` 随机眨眼 + 微呼吸 + 6 组无损 WebP 状态、专属人设与台词 |
-| **GPT** | `QtDesktopPet-Character-gpt-1.0.0.zip` | 银发白龙御姐；统一画布等比渲染、单帧安静待机 + `4.5–9s` 随机眨眼 + 微呼吸 + 6 组无损 WebP 状态、专属人设与台词 |
-| **Grok** | `QtDesktopPet-Character-grok-1.0.0.zip` | 小王冠金发哥特小恶魔女王；统一画布等比渲染、单帧安静待机 + `4.5–9s` 随机眨眼 + 微呼吸 + 6 组无损 WebP 状态、专属人设与台词 |
+| **Gemini** | `StellarPet-Character-gemini-1.0.0.zip` | 四芒星猫耳异色瞳少女；单帧安静待机 + 微呼吸 + 6 组无损 Animated WebP 状态、专属人设与 13 组离线台词 |
+| **DeepSeek** | `StellarPet-Character-deepseek-1.0.0.zip` | 深蓝女仆鲸鱼娘（大肥鱼）；单帧安静待机 + `4.5–9s` 随机眨眼 + 微呼吸 + 6 组无损 WebP 状态、专属人设与台词 |
+| **GPT** | `StellarPet-Character-gpt-1.0.0.zip` | 银发白龙御姐；统一画布等比渲染、单帧安静待机 + `4.5–9s` 随机眨眼 + 微呼吸 + 6 组无损 WebP 状态、专属人设与台词 |
+| **Grok** | `StellarPet-Character-grok-1.0.0.zip` | 小王冠金发哥特小恶魔女王；统一画布等比渲染、单帧安静待机 + `4.5–9s` 随机眨眼 + 微呼吸 + 6 组无损 WebP 状态、专属人设与台词 |
 
 ### 导入方式
 
@@ -70,11 +71,10 @@
 桌宠通过本地桥接程序接收外部 Agent 的状态，显示胶囊、对话详情和角色气泡。它只展示状态，任务执行与权限审批仍在原客户端完成。
 
 1. 启动桌宠，在 **设置 → 应用** 启用联动和底部胶囊，先点「测试联动」。
-2. **Codex / Antigravity**：在对应行点击「一键接入」，确认后自动备份并合并 Hook 配置。Codex 如提示信任 Hook，需用户批准；必要时重启客户端。自定义 `CODEX_HOME` 时，应确保客户端和桌宠使用同一目录。
-3. **DSH**：点「打开模板目录」，按 [DSH 配置步骤](examples/agent_bridge/README.md) 在个人配置的 `cordis.patch.yml` 中追加插件项，填写实际插件文件地址与桥接程序绝对路径，然后重启 DSH。插件使用 DSH 自带 Node，无需执行 `npm install`。
-4. 在各端执行一次查看目录等只读工具操作，点击胶囊查看对话及活动。每种 Agent 只有一个胶囊，工具调用次数不会叠加为对话数。
+2. **Codex / Antigravity / DSH**：均可在对应行直接点击「一键接入」，确认后自动备份并安全合并/写入配置（支持多 DSH Profile 选择及中文/空格路径 URL 编码）。Codex 如提示信任 Hook 需用户批准；DSH 写入后需**完全退出并重启 DSH** 生效（插件使用 DSH 自带 Node，无需 `npm install`）。自定义 `CODEX_HOME` 或 `DSH_HOME` 时，应确保客户端与桌宠一致。
+3. 在各端执行一次查看目录等只读工具操作，点击胶囊查看对话及活动（双击胶囊或对话可直接切回原窗口，右键还支持「框选截图并切回」并自动粘贴截图）。每种 Agent 只有一个胶囊，工具调用次数不会叠加为对话数。
 
-Codex 手动停止输出需要客户端支持并信任 `Interrupt` Hook。升级后，已接入用户应在设置页确认修复配置。桌面版与独立命令行版可能不同；旧客户端没有中断事件时，桌宠只能在状态超时后标为「待同步」，无法保证立即显示暂停。
+Codex 模板已升级覆盖 `SessionStart`、`SessionEnd`（`3s` 超时上限）、`PermissionRequest`、`Subagent*`、`*Compact` 及 `Interrupt` 等全生命周期 Hook，并自动忽略 `transcript_path=null` 的后台静默记忆线程；Antigravity 与 DSH 同步识别提问待确认、额度/步数/token 超限、拒绝确认或终止暂停及自动重试。升级桌宠与桥接器后，已接入用户应在设置页确认「一键接入 / 修复路径」（Codex 需重新信任 Hook，DSH 需完全退出并重启 DSH）。桌面版与独立命令行版可能不同；客户端没有中断事件或首步未发 Hook 即秒停时，若关闭客户端会自动归位结束，窗口保持开启则可在分级 TTL（Antigravity 思考 `60s` / 回合 `75s` / 长工具 `180s` / 已暂停 `300s` / 待确认 `600s`）超时后降为「待同步」，或右键手动「标记为已暂停」。
 
 请保留完整发布目录。移动目录后需修复 Hook 路径及 DSH 配置，Codex 可能要求重新信任。详情仅保存本次运行中的活动摘要，每个对话最多 50 条、默认展示最近 5 条，最近对话约保留 10 分钟。隐藏或清空记录不会停止外部任务；卸载前请解除接入，安装器不会自动改写第三方配置。
 
@@ -82,7 +82,7 @@ Codex 手动停止输出需要客户端支持并信任 `Interrupt` Hook。升级
 
 ## 角色工坊：从素材到桌宠
 
-角色工坊是独立程序，普通桌宠安装包不包含它。请另外下载并完整解压 `QtDesktopPet-CharacterStudio-0.3.1-windows-x64.zip`，运行 `QtDesktopPetCharacterStudio.exe`；不要只拷贝 EXE，也不要删除同目录的 `encoder/`、DLL 和插件。
+角色工坊是独立程序，普通桌宠安装包不包含它。请另外下载并完整解压 `StellarPet-CharacterStudio-0.4.0-windows-x64.zip`，运行 `StellarPetCharacterStudio.exe`；不要只拷贝 EXE，也不要删除同目录的 `encoder/`、DLL 和插件。
 
 以一组透明 PNG 待机动画为例：
 
@@ -138,9 +138,10 @@ Codex 手动停止输出需要客户端支持并信任 `Interrupt` Hook。升级
 
 - OpenAI 官方接口 `api.openai.com`：使用 Responses 接口的 `web_search` 搜索工具。
 - DeepSeek 官方接口 `api.deepseek.com`：使用 `deepseek_web_search`。
+- 阿里百炼兼容接口 `dashscope.aliyuncs.com`：自动使用 OpenAI Responses 接口与搜索工具。
 - Google Gemini 协议 `google-generative-language`：使用 Google 搜索增强，也支持采用该协议的自定义服务商配置。
 
-中转站和自定义兼容接口可在 **设置 → 联网模式** 中手动指定协议。下列名称与程序中的选项对应：
+中转站和自定义兼容接口可在 **设置 → 联网** 中手动指定协议。程序按每个 AI 服务商分组独立保存其“Provider 模式”，切换主服务商或跨服务商识屏时会自动切换对应的联网配置，无需反复手改。下列名称与程序中的选项对应：
 
 | 协议选项 | 接口与能力 |
 | --- | --- |
@@ -167,7 +168,7 @@ AI 对话和联网请求发送到用户配置的服务商接口。API 密钥与�
 
 ## 运行数据
 
-运行配置和用户数据存放在 Qt 标准用户目录 `QStandardPaths::AppConfigLocation` 与 `QStandardPaths::AppDataLocation` 中（为无缝延续历史配置、密钥与角色数据，当前底层应用目录标识仍保留为 `QtDesktopPet`，Windows 下默认位于 `%LOCALAPPDATA%\QtDesktopPet\QtDesktopPet\`），主要文件包括：
+运行配置和用户数据存放在 Qt 标准用户目录 `QStandardPaths::AppConfigLocation` 与 `QStandardPaths::AppDataLocation` 中（Windows 下默认位于 `%LOCALAPPDATA%\StellarPet\StellarPet\`；首次从原 `QtDesktopPet` 升级时会自动将配置、DPAPI 加密密钥、长期记忆、聊天记录、扩展角色包与音效无损复制到新目录，并保留原目录作备份），主要文件包括：
 
 | 文件 | 内容 |
 | --- | --- |
@@ -180,7 +181,7 @@ AI 对话和联网请求发送到用户配置的服务商接口。API 密钥与�
 | `weather_config.json` | 天气配置 |
 | `web_config.json` | 联网模式配置 |
 
-日志按大小轮转，位置为 `QStandardPaths::AppConfigLocation/logs/QtDesktopPet.log`。安装、升级和卸载注意事项见 [使用说明](使用说明.md)。
+日志按大小轮转，位置为 `QStandardPaths::AppConfigLocation/logs/StellarPet.log`。安装、升级和卸载注意事项见 [使用说明](使用说明.md)。
 
 ## 支持平台与技术选型
 
@@ -244,14 +245,14 @@ cmake --build build/mingw-release
 
 ```powershell
 powershell -NoProfile -ExecutionPolicy Bypass -File tools/package_release.ps1 `
-  -ExePath build/release/QtDesktopPet.exe
+  -ExePath build/release/StellarPet.exe
 ```
 
 生成安装器时增加 `-BuildInstaller`：
 
 ```powershell
 powershell -NoProfile -ExecutionPolicy Bypass -File tools/package_release.ps1 `
-  -ExePath build/release/QtDesktopPet.exe `
+  -ExePath build/release/StellarPet.exe `
   -BuildInstaller
 ```
 
@@ -274,6 +275,6 @@ powershell -NoProfile -ExecutionPolicy Bypass -File tools/prepare_github_export.
 
 ## 版本状态与许可证
 
-v0.3.1 的更新和验收边界见 [更新记录](CHANGELOG.md)。短时回归不能代替长期稳定性；干净 Windows、安装升级卸载及完整人工视觉验收尚未完成。安装器未签名，Windows SmartScreen 可能提示未知发布者。
+v0.4.0 的更新和验收边界见 [更新记录](CHANGELOG.md)。短时回归不能代替长期稳定性；干净 Windows、安装升级卸载及完整人工视觉验收尚未完成。安装器未签名，Windows SmartScreen 可能提示未知发布者。
 
 源码采用 MIT 许可证，详见 [许可证](LICENSE)。角色素材、图标、音效及随包第三方组件分别遵循各自授权与许可。

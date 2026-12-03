@@ -2,6 +2,7 @@
 
 #include "../agent_bridge/AgentSessionRegistry.h"
 #include "../agent_bridge/AgentStatusTypes.h"
+#include "../ai/LLMTypes.h"
 #include "../character/AnimationClip.h"
 #include "../character/CharacterDialogueProvider.h"
 #include "../character/CharacterPackage.h"
@@ -27,10 +28,13 @@
 #include <memory>
 
 class QMenu;
+class QDragEnterEvent;
+class QDropEvent;
 class QHideEvent;
 class QMoveEvent;
 class QPixmap;
 class QShowEvent;
+struct AIConfig;
 class AgentStatusBar;
 class AgentStatusServer;
 class ChatBubble;
@@ -38,12 +42,14 @@ class ChatHistoryPanel;
 class ChatInputDialog;
 class ConversationManager;
 class ConversationStore;
+class DesktopShortcutController;
 class LongTermMemoryExtractor;
 class LongTermMemoryStore;
 class NotificationDispatcher;
 class PetView;
 class ReminderManager;
 class ReminderSoundPlayer;
+class ScreenCaptureController;
 class WebChatManager;
 class WeatherManager;
 
@@ -65,6 +71,8 @@ public:
 
 protected:
     void contextMenuEvent(QContextMenuEvent *event) override;
+    void dragEnterEvent(QDragEnterEvent *event) override;
+    void dropEvent(QDropEvent *event) override;
     void hideEvent(QHideEvent *event) override;
     void showEvent(QShowEvent *event) override;
     void mouseDoubleClickEvent(QMouseEvent *event) override;
@@ -81,11 +89,18 @@ private:
     void refreshActiveCharacterPersona();
     void buildAnimationClips();
     void addStateTestActions(QMenu *menu);
+    void configureGlobalShortcuts();
+    void toggleChatInputFromShortcut();
+    void startRegionScreenCapture();
+    void startFullScreenCapture();
+    bool isScreenCaptureBusy() const;
+    AIConfig resolveEffectiveAIConfig(bool hasImages) const;
     void startChat();
     void showPendingRequestBubble(const QString &message);
     bool submitChatMessage(const QString &message, bool webEnabled);
-    bool submitAiChatMessage(const QString &message);
-    bool submitWebChatMessage(const QString &message);
+    bool submitChatMessage(const QString &message, const QVector<ChatAttachment> &attachments, bool webEnabled);
+    bool submitAiChatMessage(const QString &message, const QVector<ChatAttachment> &attachments = {});
+    bool submitWebChatMessage(const QString &message, const QVector<ChatAttachment> &attachments = {});
     bool handleLongTermMemoryChatMessage(const QString &message);
     void triggerLongTermMemoryExtractionIfNeeded(const QString &userMessage, const QString &assistantMessage);
     bool handleReminderChatMessage(const QString &message);
@@ -123,7 +138,7 @@ private:
     bool isManualStateSwitchLocked() const;
     QString pendingLocalAnimationState() const;
     void resetBubbleAutoHideTimer();
-    QPoint chatInputAnchorPosition() const;
+    QPoint resolveChatInputBottomLeftAnchor(QRect *availableRectOut = nullptr) const;
     void updateBubblePosition();
     QPoint bubbleAnchorPosition() const;
     QRect visiblePetGeometry() const;
@@ -151,6 +166,7 @@ private:
     void returnToIdleFromBehavior();
     bool isMicroInteractionBusy() const;
     void showMicroInteractionMessage(const QString &message, int durationMs = 4500);
+    void showAgentFeedbackMessage(const QString &message, int durationMs = 4000);
     void triggerPendingTapInteraction();
     void triggerTouchInteraction(const QPoint &globalPos);
     void triggerDragDropInteraction();
@@ -158,8 +174,15 @@ private:
     void tryTriggerStartupGreeting();
     void checkProactiveCare();
     void configureAgentBridge();
+    void refreshInstalledAgentSources();
     void handleExternalAgentEvent(const AgentStatusEvent &event);
     void pruneExpiredExternalAgentSessions();
+    void pauseExternalAgentSession(const QString &sessionKey);
+    void activateExternalAgentSession(const QString &sessionKey);
+    void activateExternalAgentSource(const QString &source);
+    void captureRegionAndActivateSession(const QString &sessionKey);
+    void captureRegionAndActivateSource(const QString &source);
+    void captureRegionAndActivateAgent(const AgentSessionSnapshot &targetSession);
     void dismissExternalAgentSession(const QString &sessionKey);
     void clearExternalAgentSessions();
     void syncExternalAgentPresentation(
@@ -181,11 +204,13 @@ private:
     std::unique_ptr<ChatInputDialog> m_chatInputDialog;
     std::unique_ptr<ConversationManager> m_conversationManager;
     std::unique_ptr<ConversationStore> m_conversationStore;
+    std::unique_ptr<DesktopShortcutController> m_shortcutController;
     std::unique_ptr<LongTermMemoryStore> m_longTermMemoryStore;
     std::unique_ptr<LongTermMemoryExtractor> m_longTermMemoryExtractor;
     std::unique_ptr<NotificationDispatcher> m_notificationDispatcher;
     std::unique_ptr<ReminderManager> m_reminderManager;
     std::unique_ptr<ReminderSoundPlayer> m_reminderSoundPlayer;
+    std::unique_ptr<ScreenCaptureController> m_screenCaptureController;
     std::unique_ptr<WebChatManager> m_webChatManager;
     std::unique_ptr<WeatherManager> m_weatherManager;
     std::unique_ptr<QWidget> m_reminderActionPanel;
@@ -207,6 +232,11 @@ private:
     AgentState m_activeExternalAgentState = AgentState::Idle;
     bool m_hasWorkingExternalSession = false;
     bool m_externalThinkOwned = false;
+    bool m_pendingSedentaryCareAfterAgent = false;
+    QStringList m_installedAgentSources;
+    QSet<QString> m_waveParticipatedSessionKeys;
+    QMap<QString, int> m_waveToolCountsBySession;
+    qint64 m_waveStartedAtMs = 0;
     QMap<QString, AnimationClip> m_clips;
     QMap<QString, qint64> m_clipLastAccessSerial;
     QSet<QString> m_animationPrewarmAttemptedStates;
@@ -240,6 +270,7 @@ private:
     bool m_explicitMemoryExtractionActive = false;
     bool m_settingsFallbackInContextMenuEnabled = true;
     bool m_hasActiveTriggeredReminder = false;
+    bool m_transientCaptureHiding = false;
     mutable qint64 m_visiblePetRectPixmapKey = 0;
     mutable QRect m_visiblePetRectCache;
 };

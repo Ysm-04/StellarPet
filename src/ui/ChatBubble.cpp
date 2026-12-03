@@ -5,7 +5,10 @@
 #include <QCursor>
 #include <QEvent>
 #include <QFrame>
+#include <QGuiApplication>
+#include <QHideEvent>
 #include <QRect>
+#include <QScreen>
 #include <QScrollBar>
 #include <QSize>
 #include <QTextBrowser>
@@ -23,12 +26,14 @@ constexpr int MaxBubbleHeight = 220;
 constexpr int BubblePaddingWidth = 28;
 constexpr int BubblePaddingHeight = 24;
 constexpr int BubbleWidthSafetyMargin = 12;
+constexpr int ScreenEdgeMarginPx = 6;
 
 void configureDocument(
     QTextDocument *document,
     const QTextBrowser *browser,
     const QString &message,
-    bool renderMarkdown)
+    bool renderMarkdown,
+    bool isHtml = false)
 {
     if (document == nullptr || browser == nullptr)
     {
@@ -37,6 +42,13 @@ void configureDocument(
 
     document->setDefaultTextOption(browser->document()->defaultTextOption());
     document->setDocumentMargin(browser->document()->documentMargin());
+    if (isHtml)
+    {
+        document->setDefaultStyleSheet(QString());
+        document->setDefaultFont(browser->font());
+        document->setHtml(message);
+        return;
+    }
     if (renderMarkdown)
     {
         MarkdownViewHelper::applyMarkdownToDocument(document, message, browser->font(), true);
@@ -48,10 +60,15 @@ void configureDocument(
     document->setPlainText(message);
 }
 
-QSizeF documentSizeForWidth(const QTextBrowser *browser, const QString &message, int width, bool renderMarkdown)
+QSizeF documentSizeForWidth(
+    const QTextBrowser *browser,
+    const QString &message,
+    int width,
+    bool renderMarkdown,
+    bool isHtml = false)
 {
     QTextDocument document;
-    configureDocument(&document, browser, message, renderMarkdown);
+    configureDocument(&document, browser, message, renderMarkdown, isHtml);
     document.setTextWidth(width);
     return document.size();
 }
@@ -103,14 +120,30 @@ ChatBubble::ChatBubble(QWidget *parent)
     layout->addWidget(m_textBrowser);
 
     connect(m_textBrowser, &QTextBrowser::anchorClicked, this, [this](const QUrl &url) {
+        if (url.scheme() == QStringLiteral("stellarpet"))
+        {
+            const auto callback = m_internalLinkCallback;
+            hideBubble();
+            if (callback)
+            {
+                callback(url);
+            }
+            return;
+        }
         resetAutoHideTimer();
         MarkdownViewHelper::openExternalUrlIfSafe(url);
     });
 
     m_hideTimer.setSingleShot(true);
     connect(&m_hideTimer, &QTimer::timeout, this, [this]() {
+        m_currentPriority = BubblePriority::MicroInteraction;
         hide();
     });
+}
+
+void ChatBubble::setInternalLinkCallback(std::function<void(const QUrl &)> callback)
+{
+    m_internalLinkCallback = std::move(callback);
 }
 
 void ChatBubble::showMessage(
@@ -118,8 +151,15 @@ void ChatBubble::showMessage(
     const QPoint &anchorPosition,
     int durationMs,
     bool scrollToBottom,
-    bool renderMarkdown)
+    bool renderMarkdown,
+    BubblePriority priority)
 {
+    if (isVisible() && static_cast<int>(priority) < static_cast<int>(m_currentPriority))
+    {
+        return;
+    }
+
+    m_currentPriority = priority;
     m_anchorPosition = anchorPosition;
     m_autoHideDurationMs = durationMs;
     const QString trimmed = message.trimmed();
@@ -137,9 +177,9 @@ void ChatBubble::showMessage(
         m_textBrowser->document()->setPlainText(trimmed);
     }
 
-    const QSize bubbleSize = preferredBubbleSize(trimmed, renderMarkdown);
+    const QSize bubbleSize = preferredBubbleSize(trimmed, renderMarkdown, false);
     const int documentWidth = bubbleSize.width() - BubblePaddingWidth;
-    const QSizeF documentSize = documentSizeForWidth(m_textBrowser, trimmed, documentWidth, renderMarkdown);
+    const QSizeF documentSize = documentSizeForWidth(m_textBrowser, trimmed, documentWidth, renderMarkdown, false);
     const bool needsVerticalScroll = documentSize.height() + BubblePaddingHeight > MaxBubbleHeight;
     m_textBrowser->setVerticalScrollBarPolicy(needsVerticalScroll ? Qt::ScrollBarAsNeeded : Qt::ScrollBarAlwaysOff);
     m_textBrowser->setFixedSize(bubbleSize);
@@ -150,6 +190,66 @@ void ChatBubble::showMessage(
 
     m_textBrowser->verticalScrollBar()->setValue(
         scrollToBottom ? m_textBrowser->verticalScrollBar()->maximum() : 0);
+
+    if (durationMs > 0)
+    {
+        m_hideTimer.start(durationMs);
+    }
+    else
+    {
+        m_hideTimer.stop();
+    }
+}
+
+void ChatBubble::showActionableMessage(
+    const QString &plainMessage,
+    const QString &actionLabel,
+    const QUrl &actionUrl,
+    const QPoint &anchorPosition,
+    int durationMs,
+    BubblePriority priority)
+{
+    if (isVisible() && static_cast<int>(priority) < static_cast<int>(m_currentPriority))
+    {
+        return;
+    }
+
+    const QString trimmed = plainMessage.trimmed();
+    if (actionLabel.trimmed().isEmpty() || !actionUrl.isValid())
+    {
+        showMessage(trimmed, anchorPosition, durationMs, false, false, priority);
+        return;
+    }
+
+    m_currentPriority = priority;
+
+    QString escapedBody = trimmed.toHtmlEscaped();
+    escapedBody.replace(QStringLiteral("\r\n"), QStringLiteral("\n"));
+    escapedBody.replace(QLatin1Char('\n'), QStringLiteral("<br>"));
+    const QString href = QString::fromLatin1(actionUrl.toEncoded()).toHtmlEscaped();
+    const QString html = QStringLiteral("%1 <a href=\"%2\" style=\"color:#2563eb;text-decoration:none;font-weight:600;\">%3</a>")
+        .arg(escapedBody, href, actionLabel.trimmed().toHtmlEscaped());
+
+    m_anchorPosition = anchorPosition;
+    m_autoHideDurationMs = durationMs;
+    m_textBrowser->clear();
+    m_textBrowser->setCurrentCharFormat(QTextCharFormat());
+    m_textBrowser->document()->setDefaultStyleSheet(QString());
+    m_textBrowser->document()->setDefaultFont(m_textBrowser->font());
+    m_textBrowser->viewport()->setCursor(Qt::PointingHandCursor);
+    m_textBrowser->document()->setHtml(html);
+
+    const QSize bubbleSize = preferredBubbleSize(html, false, true);
+    const int documentWidth = bubbleSize.width() - BubblePaddingWidth;
+    const QSizeF documentSize = documentSizeForWidth(m_textBrowser, html, documentWidth, false, true);
+    const bool needsVerticalScroll = documentSize.height() + BubblePaddingHeight > MaxBubbleHeight;
+    m_textBrowser->setVerticalScrollBarPolicy(needsVerticalScroll ? Qt::ScrollBarAsNeeded : Qt::ScrollBarAlwaysOff);
+    m_textBrowser->setFixedSize(bubbleSize);
+    setFixedSize(bubbleSize);
+    updatePosition();
+    show();
+    raise();
+    m_textBrowser->verticalScrollBar()->setValue(0);
 
     if (durationMs > 0)
     {
@@ -181,7 +281,24 @@ void ChatBubble::resetAutoHideTimer()
 void ChatBubble::hideBubble()
 {
     m_hideTimer.stop();
+    m_currentPriority = BubblePriority::MicroInteraction;
     hide();
+}
+
+ChatBubble::BubblePriority ChatBubble::currentPriority() const
+{
+    return m_currentPriority;
+}
+
+bool ChatBubble::hasVisiblePriorityAtLeast(BubblePriority minimumPriority) const
+{
+    return isVisible() && static_cast<int>(m_currentPriority) >= static_cast<int>(minimumPriority);
+}
+
+void ChatBubble::hideEvent(QHideEvent *event)
+{
+    m_currentPriority = BubblePriority::MicroInteraction;
+    QWidget::hideEvent(event);
 }
 
 bool ChatBubble::eventFilter(QObject *watched, QEvent *event)
@@ -213,10 +330,10 @@ bool ChatBubble::isUserInteractionEvent(QEvent *event) const
     }
 }
 
-QSize ChatBubble::preferredBubbleSize(const QString &message, bool renderMarkdown) const
+QSize ChatBubble::preferredBubbleSize(const QString &message, bool renderMarkdown, bool isHtml) const
 {
     QTextDocument singleLineDocument;
-    configureDocument(&singleLineDocument, m_textBrowser, message, renderMarkdown);
+    configureDocument(&singleLineDocument, m_textBrowser, message, renderMarkdown, isHtml);
     singleLineDocument.setTextWidth(-1);
 
     const int singleLineWidth = qCeil(singleLineDocument.idealWidth())
@@ -224,7 +341,12 @@ QSize ChatBubble::preferredBubbleSize(const QString &message, bool renderMarkdow
         + BubbleWidthSafetyMargin;
     int preferredWidth = qBound(MinBubbleWidth, singleLineWidth, MaxBubbleWidth);
 
-    QSizeF documentSize = documentSizeForWidth(m_textBrowser, message, preferredWidth - BubblePaddingWidth, renderMarkdown);
+    QSizeF documentSize = documentSizeForWidth(
+        m_textBrowser,
+        message,
+        preferredWidth - BubblePaddingWidth,
+        renderMarkdown,
+        isHtml);
     int preferredHeight = qCeil(documentSize.height()) + BubblePaddingHeight;
     if (preferredHeight > MaxBubbleHeight)
     {
@@ -234,7 +356,8 @@ QSize ChatBubble::preferredBubbleSize(const QString &message, bool renderMarkdow
             m_textBrowser,
             message,
             preferredWidth - BubblePaddingWidth - scrollbarWidth,
-            renderMarkdown);
+            renderMarkdown,
+            isHtml);
         preferredHeight = qCeil(documentSize.height()) + BubblePaddingHeight;
     }
 
@@ -243,5 +366,30 @@ QSize ChatBubble::preferredBubbleSize(const QString &message, bool renderMarkdow
 
 void ChatBubble::updatePosition()
 {
-    move(m_anchorPosition.x() - width() / 2, m_anchorPosition.y() - height());
+    int targetX = m_anchorPosition.x() - width() / 2;
+    int targetY = m_anchorPosition.y() - height();
+
+    QScreen *screen = QGuiApplication::screenAt(m_anchorPosition);
+    if (screen == nullptr)
+    {
+        screen = QGuiApplication::screenAt(frameGeometry().center());
+    }
+    if (screen == nullptr)
+    {
+        screen = QGuiApplication::primaryScreen();
+    }
+
+    if (screen != nullptr)
+    {
+        const QRect bounds = screen->availableGeometry();
+        const int minX = bounds.left() + ScreenEdgeMarginPx;
+        const int maxX = qMax(minX, bounds.right() - width() - ScreenEdgeMarginPx + 1);
+        targetX = qBound(minX, targetX, maxX);
+
+        const int minY = bounds.top() + ScreenEdgeMarginPx;
+        const int maxY = qMax(minY, bounds.bottom() - height() - ScreenEdgeMarginPx + 1);
+        targetY = qBound(minY, targetY, maxY);
+    }
+
+    move(targetX, targetY);
 }

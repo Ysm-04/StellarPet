@@ -692,7 +692,7 @@ void LongTermMemoryExtractor::extractFromContextAsync(
 
                 const QString message = !lastStoreError.isEmpty()
                     ? lastStoreError
-                    : QStringLiteral("未能从最近对话中提炼出明确的长期记忆，你可以直接对我说“记住我正在开发 QtDesktopPet 桌面宠物项目”。");
+                    : QStringLiteral("未能从最近对话中提炼出明确的长期记忆，你可以直接对我说“记住我正在开发 StellarPet 桌面宠物项目”。");
                 completedCallback({false, {}, message});
             }
         });
@@ -778,7 +778,7 @@ ChatRequest LongTermMemoryExtractor::buildExplicitContextExtractionRequest(
         "你是用户的长期记忆提炼助手。用户刚刚发出了显式的“结合上文记住/提炼到长期记忆”指令。\n"
         "请根据下方提供的【近期对话上下文】和【用户记忆指令】，把用户要求记住的目标（例如用户维护或开发的项目名称、技术栈、核心定位与进展，或用户刚才提到的个人偏好、身份与重要事实）提炼为 1～3 条清晰、自包含的长期记忆：\n"
         "- 类别取值：profile（个人画像）、preference（偏好习惯）、project（项目背景）、fact（重要事实）；\n"
-        "- 每条 content 必须写出具体的项目名/框架名/事实全称（例如“用户正在开发基于 C++17 与 Qt6 的桌面宠物项目 QtDesktopPet”），严禁只写“这个项目”“该框架”等无具体含义的代词；\n"
+        "- 每条 content 必须写出具体的项目名/框架名/事实全称（例如“用户正在开发基于 C++17 与 Qt6 的桌面宠物项目 StellarPet”），严禁只写“这个项目”“该框架”等无具体含义的代词；\n"
         "- 严禁提取桌面宠物/AI助手自身的角色设定、扮演身份、角色名字或角色绑定称呼，只提炼用户本人的身份、偏好、项目与事实；\n"
         "- 严禁包含任何 API Key、Token、密码等敏感凭据；\n"
         "- 请只输出严格 JSON 数组，格式：[{\"category\":\"profile|preference|project|fact\",\"content\":\"简短第三人称陈述（不超过80字）\"}]。");
