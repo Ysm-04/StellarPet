@@ -1,10 +1,56 @@
 #include "MultimodalMessageCodec.h"
 
 #include <QJsonObject>
+#include <QMutex>
+#include <QMutexLocker>
 #include <QRegularExpression>
+#include <QSet>
+#include <QStringList>
 
 namespace
 {
+QString normalizedTemperatureModelKey(const QString &model)
+{
+    QString normalized = model.trimmed().toLower();
+    const int slashIdx = normalized.lastIndexOf(QLatin1Char('/'));
+    if (slashIdx >= 0)
+    {
+        normalized = normalized.mid(slashIdx + 1);
+    }
+    return normalized;
+}
+
+QMutex &runtimeUnsupportedTemperatureMutex()
+{
+    static QMutex mutex;
+    return mutex;
+}
+
+QSet<QString> &runtimeUnsupportedTemperatureModels()
+{
+    static QSet<QString> models;
+    return models;
+}
+
+QJsonArray toAnthropicPartsArray(const QJsonValue &contentValue)
+{
+    if (contentValue.isArray())
+    {
+        return contentValue.toArray();
+    }
+
+    QJsonArray array;
+    const QString text = contentValue.toString();
+    if (!text.trimmed().isEmpty())
+    {
+        QJsonObject part;
+        part.insert(QStringLiteral("type"), QStringLiteral("text"));
+        part.insert(QStringLiteral("text"), text);
+        array.append(part);
+    }
+    return array;
+}
+
 QString imageDataUrl(const ChatAttachment &attachment)
 {
     return QStringLiteral("data:")
@@ -141,15 +187,86 @@ QString stripLeadingThinkBlocks(QString text)
 
 bool modelSupportsSamplingTemperature(const QString &model)
 {
-    QString normalized = model.trimmed().toLower();
-    const int slashIdx = normalized.lastIndexOf(QLatin1Char('/'));
-    if (slashIdx >= 0)
+    const QString normalized = normalizedTemperatureModelKey(model);
+    if (normalized.isEmpty())
     {
-        normalized = normalized.mid(slashIdx + 1);
+        return true;
+    }
+
+    {
+        QMutexLocker locker(&runtimeUnsupportedTemperatureMutex());
+        if (runtimeUnsupportedTemperatureModels().contains(normalized))
+        {
+            return false;
+        }
     }
 
     static const QRegularExpression reasoningModelRegex(QStringLiteral("^o[134](?:$|[-_])"));
-    return !reasoningModelRegex.match(normalized).hasMatch();
+    if (reasoningModelRegex.match(normalized).hasMatch())
+    {
+        return false;
+    }
+
+    static const QRegularExpression fixedKimiSeriesRegex(QStringLiteral("^kimi-k(?:2\\.[5-9]|[3-9]|\\d{2,})(?:$|[-_.])"));
+    if (fixedKimiSeriesRegex.match(normalized).hasMatch()
+        || normalized.startsWith(QStringLiteral("kimi-thinking"))
+        || normalized.startsWith(QStringLiteral("kimi-for-coding"))
+        || (normalized.startsWith(QStringLiteral("kimi-")) && normalized.contains(QStringLiteral("thinking"))))
+    {
+        return false;
+    }
+
+    return true;
+}
+
+bool isTemperatureUnsupportedError(int httpStatus, const QString &errorMessage)
+{
+    if (httpStatus != 400 && httpStatus != 422)
+    {
+        return false;
+    }
+
+    const QString lowered = errorMessage.trimmed().toLower();
+    if (!lowered.contains(QStringLiteral("temperature")))
+    {
+        return false;
+    }
+
+    return lowered.contains(QStringLiteral("invalid temperature"))
+        || lowered.contains(QStringLiteral("only 1 is allowed"))
+        || lowered.contains(QStringLiteral("not support"))
+        || lowered.contains(QStringLiteral("unsupported"))
+        || lowered.contains(QStringLiteral("not allowed"))
+        || lowered.contains(QStringLiteral("must be 1"))
+        || lowered.contains(QStringLiteral("cannot be"));
+}
+
+void markModelTemperatureUnsupported(const QString &model)
+{
+    const QString normalized = normalizedTemperatureModelKey(model);
+    if (normalized.isEmpty())
+    {
+        return;
+    }
+
+    QMutexLocker locker(&runtimeUnsupportedTemperatureMutex());
+    runtimeUnsupportedTemperatureModels().insert(normalized);
+}
+
+double effectiveSamplingTemperature(const AIConfig &config)
+{
+    const QString provider = normalizeAIProviderId(config.provider);
+    const QUrl url(config.baseUrl.trimmed());
+    const QString host = url.host();
+    const bool isMoonshot = provider == QStringLiteral("kimi")
+        || host.compare(QStringLiteral("api.moonshot.cn"), Qt::CaseInsensitive) == 0
+        || host.compare(QStringLiteral("api.moonshot.ai"), Qt::CaseInsensitive) == 0;
+    if (isMoonshot)
+    {
+        return qBound(0.0, config.temperature, 1.0);
+    }
+
+    return qBound(0.0, config.temperature, 2.0);
 }
 
 QJsonValue buildOpenAIChatContent(const ChatMessage &message)
@@ -233,6 +350,144 @@ QJsonArray buildGeminiParts(const ChatMessage &message)
     }
 
     return parts;
+}
+
+QJsonValue buildAnthropicContent(const ChatMessage &message)
+{
+    const QVector<ChatAttachment> images = validImageAttachments(message);
+    if (images.isEmpty() || message.role == QStringLiteral("assistant") || message.role == QStringLiteral("system"))
+    {
+        return QJsonValue(message.content);
+    }
+
+    QJsonArray parts;
+    for (const ChatAttachment &image : images)
+    {
+        QJsonObject source;
+        source.insert(QStringLiteral("type"), QStringLiteral("base64"));
+        source.insert(QStringLiteral("media_type"), image.mimeType.trimmed());
+        source.insert(QStringLiteral("data"), QString::fromLatin1(image.data.toBase64()));
+
+        QJsonObject imagePart;
+        imagePart.insert(QStringLiteral("type"), QStringLiteral("image"));
+        imagePart.insert(QStringLiteral("source"), source);
+        parts.append(imagePart);
+    }
+
+    if (!message.content.trimmed().isEmpty())
+    {
+        parts.append(openAITextPart(QStringLiteral("text"), message.content));
+    }
+
+    return parts;
+}
+
+QJsonObject buildAnthropicMessagesPayload(const ChatRequest &request, const AIConfig &config, bool stream)
+{
+    QStringList systemParts;
+    QJsonArray messages;
+
+    for (const ChatMessage &message : request.messages)
+    {
+        const QString content = message.content.trimmed();
+        const bool hasImages = hasImageAttachments(message);
+        if (content.isEmpty() && !hasImages)
+        {
+            continue;
+        }
+
+        if (message.role == QStringLiteral("system"))
+        {
+            if (!content.isEmpty())
+            {
+                systemParts.append(content);
+            }
+            continue;
+        }
+
+        const QString role = message.role == QStringLiteral("assistant")
+            ? QStringLiteral("assistant")
+            : QStringLiteral("user");
+        const QJsonValue contentValue = buildAnthropicContent(message);
+
+        if (!messages.isEmpty())
+        {
+            QJsonObject previous = messages.last().toObject();
+            if (previous.value(QStringLiteral("role")).toString() == role)
+            {
+                QJsonArray mergedParts = toAnthropicPartsArray(previous.value(QStringLiteral("content")));
+                const QJsonArray appendedParts = toAnthropicPartsArray(contentValue);
+                for (const QJsonValue &part : appendedParts)
+                {
+                    mergedParts.append(part);
+                }
+                previous.insert(QStringLiteral("content"), mergedParts);
+                messages[messages.size() - 1] = previous;
+                continue;
+            }
+        }
+
+        QJsonObject item;
+        item.insert(QStringLiteral("role"), role);
+        item.insert(QStringLiteral("content"), contentValue);
+        messages.append(item);
+    }
+
+    QJsonObject payload;
+    payload.insert(QStringLiteral("model"), config.model);
+    payload.insert(QStringLiteral("max_tokens"), qMax(256, config.maxTokens));
+    payload.insert(QStringLiteral("messages"), messages);
+    payload.insert(QStringLiteral("stream"), stream);
+
+    if (!systemParts.isEmpty())
+    {
+        payload.insert(QStringLiteral("system"), systemParts.join(QStringLiteral("\n\n")));
+    }
+
+    if (modelSupportsSamplingTemperature(config.model))
+    {
+        payload.insert(QStringLiteral("temperature"), qBound(0.0, config.temperature, 1.0));
+    }
+
+    return payload;
+}
+
+QUrl buildAnthropicMessagesUrl(const AIConfig &config)
+{
+    QString baseUrl = config.baseUrl.trimmed();
+    while (baseUrl.endsWith(QLatin1Char('/')))
+    {
+        baseUrl.chop(1);
+    }
+    if (baseUrl.isEmpty())
+    {
+        return {};
+    }
+
+    QString path = config.path.trimmed();
+    if (path.isEmpty())
+    {
+        path = QStringLiteral("/v1/messages");
+    }
+    if (!path.startsWith(QLatin1Char('/')))
+    {
+        path.prepend(QLatin1Char('/'));
+    }
+
+    if (baseUrl.endsWith(QStringLiteral("/messages"), Qt::CaseInsensitive)
+        && (path.compare(QStringLiteral("/v1/messages"), Qt::CaseInsensitive) == 0
+            || path.compare(QStringLiteral("/messages"), Qt::CaseInsensitive) == 0))
+    {
+        return QUrl(baseUrl);
+    }
+
+    if (baseUrl.endsWith(QStringLiteral("/v1"), Qt::CaseInsensitive)
+        && path.startsWith(QStringLiteral("/v1/"), Qt::CaseInsensitive))
+    {
+        baseUrl.chop(3);
+    }
+
+    return QUrl(baseUrl + path);
 }
 
 namespace

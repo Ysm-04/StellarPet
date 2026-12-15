@@ -7,7 +7,7 @@ void NotificationDispatcher::setShowCallback(ShowCallback callback)
     m_showCallback = std::move(callback);
 }
 
-bool NotificationDispatcher::showReminder(const QString &title, const QString &message) const
+bool NotificationDispatcher::showNotification(const QString &title, const QString &message) const
 {
     if (m_showCallback)
     {

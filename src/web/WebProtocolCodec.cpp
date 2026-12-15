@@ -2,11 +2,13 @@
 
 #include "../ai/AIDiagnostics.h"
 #include "../ai/MultimodalMessageCodec.h"
+#include "../util/MarkdownFormatter.h"
 
 #include <QJsonArray>
 #include <QJsonDocument>
 #include <QJsonParseError>
 #include <QJsonValue>
+#include <QRegularExpression>
 #include <QSet>
 #include <QStringList>
 #include <QStringView>
@@ -257,7 +259,227 @@ QString urlFromObject(const QJsonObject &object)
     {
         url = object.value(QStringLiteral("uri")).toString().trimmed();
     }
+    if (url.isEmpty())
+    {
+        url = object.value(QStringLiteral("link")).toString().trimmed();
+    }
     return url;
+}
+
+bool isPlaceholderOrLocalHost(const QString &url)
+{
+    const QString host = QUrl(url).host().trimmed().toLower();
+    if (host.isEmpty())
+    {
+        return true;
+    }
+
+    return host == QStringLiteral("localhost")
+        || host == QStringLiteral("127.0.0.1")
+        || host == QStringLiteral("::1")
+        || host == QStringLiteral("example.com")
+        || host == QStringLiteral("example.org")
+        || host == QStringLiteral("example.net")
+        || host.endsWith(QStringLiteral(".example.com"))
+        || host.endsWith(QStringLiteral(".example.org"))
+        || host.endsWith(QStringLiteral(".example.net"));
+}
+
+QString stripTrailingUrlPunctuation(QString url)
+{
+    static const QString trailingChars = QStringLiteral(".,;:!?)】》。，；！？'\"");
+    while (!url.isEmpty() && trailingChars.contains(url.back()))
+    {
+        url.chop(1);
+    }
+    return url;
+}
+
+QVector<WebCitation> extractInlineExternalCitations(const QString &text, const QString &sourceName)
+{
+    QVector<WebCitation> citations;
+    QSet<QString> seenUrls;
+    constexpr int MaxInlineCitations = 12;
+
+    static const QRegularExpression markdownLinkRe(
+        QStringLiteral("\\[([^\\]\\r\\n]{1,160})\\]\\((https?://[^\\s<>\\)\"'\\]]+)\\)"),
+        QRegularExpression::CaseInsensitiveOption);
+    QRegularExpressionMatchIterator mdIt = markdownLinkRe.globalMatch(text);
+    while (mdIt.hasNext() && citations.size() < MaxInlineCitations)
+    {
+        const QRegularExpressionMatch match = mdIt.next();
+        const QString title = match.captured(1).trimmed();
+        const QString url = stripTrailingUrlPunctuation(match.captured(2).trimmed());
+        if (!isPlaceholderOrLocalHost(url) && MarkdownFormatter::isSafeExternalWebUrl(QUrl(url)))
+        {
+            appendCitation(&citations, &seenUrls, title, url, sourceName);
+        }
+    }
+
+    static const QRegularExpression bareUrlRe(
+        QStringLiteral("(https?://[^\\s<>\\)\"'\\]]+)"),
+        QRegularExpression::CaseInsensitiveOption);
+    QRegularExpressionMatchIterator bareIt = bareUrlRe.globalMatch(text);
+    while (bareIt.hasNext() && citations.size() < MaxInlineCitations)
+    {
+        const QRegularExpressionMatch match = bareIt.next();
+        const QString url = stripTrailingUrlPunctuation(match.captured(1).trimmed());
+        if (!isPlaceholderOrLocalHost(url) && MarkdownFormatter::isSafeExternalWebUrl(QUrl(url)))
+        {
+            appendCitation(&citations, &seenUrls, QString(), url, sourceName);
+        }
+    }
+
+    return citations;
+}
+
+void collectGatewaySearchEvidence(
+    const QJsonObject &obj,
+    QVector<WebCitation> *citations,
+    QSet<QString> *seenUrls,
+    const QString &sourceName,
+    bool *usedWebOut)
+{
+    if (obj.isEmpty())
+    {
+        return;
+    }
+
+    const QJsonObject usage = obj.value(QStringLiteral("usage")).toObject();
+    if (!usage.isEmpty())
+    {
+        if (usage.value(QStringLiteral("server_tool_use")).toObject().value(QStringLiteral("web_search_requests")).toInt(0) > 0
+            || usage.value(QStringLiteral("web_search_requests")).toInt(0) > 0
+            || usage.value(QStringLiteral("num_search_queries")).toInt(0) > 0
+            || !usage.value(QStringLiteral("search_context_size")).toString().trimmed().isEmpty())
+        {
+            if (usedWebOut != nullptr)
+            {
+                *usedWebOut = true;
+            }
+        }
+    }
+
+    static const QStringList arrayKeys = {
+        QStringLiteral("search_results"),
+        QStringLiteral("web_search"),
+        QStringLiteral("sources"),
+        QStringLiteral("references"),
+    };
+    for (const QString &key : arrayKeys)
+    {
+        const QJsonArray arr = obj.value(key).toArray();
+        if (arr.isEmpty())
+        {
+            continue;
+        }
+        for (const QJsonValue &item : arr)
+        {
+            if (item.isString())
+            {
+                const QString url = item.toString().trimmed();
+                if (isHttpUrl(url))
+                {
+                    appendCitation(citations, seenUrls, QString(), url, sourceName);
+                    if (usedWebOut != nullptr)
+                    {
+                        *usedWebOut = true;
+                    }
+                }
+            }
+            else if (item.isObject())
+            {
+                if (usedWebOut != nullptr)
+                {
+                    *usedWebOut = true;
+                }
+                const QJsonObject itemObj = item.toObject();
+                const QString url = urlFromObject(itemObj);
+                if (isHttpUrl(url))
+                {
+                    QString title = itemObj.value(QStringLiteral("title")).toString().trimmed();
+                    if (title.isEmpty())
+                    {
+                        title = itemObj.value(QStringLiteral("name")).toString().trimmed();
+                    }
+                    appendCitation(citations, seenUrls, title, url, sourceName);
+                }
+            }
+        }
+    }
+
+    const auto inspectGroundingObject = [citations, seenUrls, sourceName, usedWebOut](const QJsonObject &grounding) {
+        if (grounding.isEmpty())
+        {
+            return;
+        }
+        const QJsonArray queries = grounding.value(QStringLiteral("webSearchQueries")).toArray();
+        const QJsonArray chunks = grounding.value(QStringLiteral("groundingChunks")).toArray();
+        if (!queries.isEmpty() || !chunks.isEmpty() || !grounding.value(QStringLiteral("groundingSupports")).toArray().isEmpty())
+        {
+            if (usedWebOut != nullptr)
+            {
+                *usedWebOut = true;
+            }
+        }
+        for (const QJsonValue &chunkVal : chunks)
+        {
+            if (!chunkVal.isObject())
+            {
+                continue;
+            }
+            const QJsonObject web = chunkVal.toObject().value(QStringLiteral("web")).toObject();
+            const QString url = urlFromObject(web);
+            if (isHttpUrl(url))
+            {
+                appendCitation(citations, seenUrls, web.value(QStringLiteral("title")).toString(), url, sourceName);
+            }
+        }
+    };
+    inspectGroundingObject(obj.value(QStringLiteral("groundingMetadata")).toObject());
+    inspectGroundingObject(obj.value(QStringLiteral("grounding_metadata")).toObject());
+
+    const QJsonObject providerSpecific = obj.value(QStringLiteral("provider_specific_fields")).toObject();
+    if (!providerSpecific.isEmpty())
+    {
+        collectGatewaySearchEvidence(providerSpecific, citations, seenUrls, sourceName, usedWebOut);
+    }
+}
+
+void applyInlineCitationFallback(
+    const QString &content,
+    const QString &sourceName,
+    bool usedWeb,
+    QVector<WebCitation> *citations,
+    bool *inferredFromContentOut)
+{
+    if (inferredFromContentOut != nullptr)
+    {
+        *inferredFromContentOut = false;
+    }
+    if (usedWeb
+        || citations == nullptr
+        || !citations->isEmpty()
+        || content.trimmed().isEmpty()
+        || WebProtocolCodec::hasExplicitOfflineDisclaimer(content))
+    {
+        return;
+    }
+
+    const QVector<WebCitation> inlineCitations = extractInlineExternalCitations(content, sourceName);
+    if (!inlineCitations.isEmpty())
+    {
+        *citations = inlineCitations;
+        if (inferredFromContentOut != nullptr)
+        {
+            *inferredFromContentOut = true;
+        }
+    }
+}
+
+QUrl buildAnthropicWebSearchUrl(const AIConfig &config)
+{
+    return MultimodalMessageCodec::buildAnthropicMessagesUrl(config);
 }
 
 void collectOpenAIAnnotations(
@@ -596,6 +818,7 @@ WebChatResponse parseOpenAIResponsesObject(const QJsonObject &root, int httpStat
         content = collectedOutputText;
     }
     content = MultimodalMessageCodec::stripLeadingThinkBlocks(content);
+    collectGatewaySearchEvidence(root, &citations, &seenUrls, QStringLiteral("OpenAI Web Search"), &usedWeb);
 
     usedWeb = usedWeb || !citations.isEmpty();
     if (content.trimmed().isEmpty())
@@ -606,7 +829,9 @@ WebChatResponse parseOpenAIResponsesObject(const QJsonObject &root, int httpStat
         return {false, usedWeb, {}, errorMsg, citations, httpStatus};
     }
 
-    return {true, usedWeb, content, {}, citations, httpStatus};
+    bool inferredFromContent = false;
+    applyInlineCitationFallback(content, QStringLiteral("OpenAI Web Search"), usedWeb, &citations, &inferredFromContent);
+    return {true, usedWeb, content, {}, citations, httpStatus, inferredFromContent};
 }
 
 QString extractStreamErrorMessage(const QJsonObject &root, const QByteArray &dataPayload)
@@ -646,12 +871,69 @@ QString emptyContentErrorMessageForKind(WebProviderKind kind)
     {
         return QStringLiteral("Gemini 联网响应内容为空。");
     }
+    if (kind == WebProviderKind::AnthropicWebSearch)
+    {
+        return QStringLiteral("Anthropic 联网响应内容为空。");
+    }
     return QStringLiteral("联网响应内容为空。");
+}
+
+void collectAnthropicCitations(
+    const QJsonArray &citationsArray,
+    QVector<WebCitation> *citations,
+    QSet<QString> *seenUrls)
+{
+    for (const QJsonValue &value : citationsArray)
+    {
+        if (!value.isObject())
+        {
+            continue;
+        }
+        const QJsonObject obj = value.toObject();
+        const QString url = obj.value(QStringLiteral("url")).toString().trimmed();
+        if (url.isEmpty())
+        {
+            continue;
+        }
+        appendCitation(
+            citations,
+            seenUrls,
+            obj.value(QStringLiteral("title")).toString(),
+            url,
+            QStringLiteral("Anthropic Web Search"));
+    }
 }
 }
 
 namespace WebProtocolCodec
 {
+bool hasExplicitOfflineDisclaimer(const QString &text)
+{
+    const QString lower = text.toLower();
+    static const QStringList markers = {
+        QStringLiteral("无法联网"),
+        QStringLiteral("不能联网"),
+        QStringLiteral("无法访问互联网"),
+        QStringLiteral("不能访问互联网"),
+        QStringLiteral("没有联网"),
+        QStringLiteral("不具备联网"),
+        QStringLiteral("无法实时获取"),
+        QStringLiteral("知识截止"),
+        QStringLiteral("cannot browse"),
+        QStringLiteral("unable to access the internet"),
+        QStringLiteral("don't have internet"),
+        QStringLiteral("do not have access to the internet"),
+    };
+    for (const QString &marker : markers)
+    {
+        if (lower.contains(marker))
+        {
+            return true;
+        }
+    }
+    return false;
+}
+
 void LeadingThinkStreamFilter::reset()
 {
     m_state = State::InspectingStart;
@@ -1002,6 +1284,7 @@ bool WebStreamAccumulator::feedSseEvent(
             : QStringLiteral("OpenAI Web Search");
 
         collectRootCitationsArray(root, &m_citations, &m_seenUrls, sourceName);
+        collectGatewaySearchEvidence(root, &m_citations, &m_seenUrls, sourceName, &m_usedWeb);
 
         const QJsonArray choices = root.value(QStringLiteral("choices")).toArray();
         if (choices.isEmpty() || !choices.first().isObject())
@@ -1013,6 +1296,9 @@ bool WebStreamAccumulator::feedSseEvent(
         const QJsonObject delta = choice.value(QStringLiteral("delta")).toObject();
         const QJsonObject message = choice.value(QStringLiteral("message")).toObject();
 
+        collectGatewaySearchEvidence(choice, &m_citations, &m_seenUrls, sourceName, &m_usedWeb);
+        collectGatewaySearchEvidence(delta, &m_citations, &m_seenUrls, sourceName, &m_usedWeb);
+        collectGatewaySearchEvidence(message, &m_citations, &m_seenUrls, sourceName, &m_usedWeb);
         collectChatAnnotations(delta.value(QStringLiteral("annotations")).toArray(), &m_citations, &m_seenUrls, sourceName, isDeepSeek);
         collectChatAnnotations(message.value(QStringLiteral("annotations")).toArray(), &m_citations, &m_seenUrls, sourceName, isDeepSeek);
 
@@ -1095,6 +1381,72 @@ bool WebStreamAccumulator::feedSseEvent(
         return true;
     }
 
+    if (m_kind == WebProviderKind::AnthropicWebSearch)
+    {
+        collectGatewaySearchEvidence(root, &m_citations, &m_seenUrls, QStringLiteral("Anthropic Web Search"), &m_usedWeb);
+        if (eventName == QStringLiteral("content_block_start"))
+        {
+            const QJsonObject block = root.value(QStringLiteral("content_block")).toObject();
+            const QString blockType = block.value(QStringLiteral("type")).toString();
+            const QString blockName = block.value(QStringLiteral("name")).toString();
+            if ((blockType == QStringLiteral("server_tool_use") && blockName == QStringLiteral("web_search"))
+                || blockType == QStringLiteral("web_search_tool_result"))
+            {
+                m_usedWeb = true;
+                collectSourceObjectsRecursive(block, &m_citations, &m_seenUrls, QStringLiteral("Anthropic Web Search"));
+            }
+            return true;
+        }
+
+        if (eventName == QStringLiteral("content_block_delta"))
+        {
+            const QJsonObject delta = root.value(QStringLiteral("delta")).toObject();
+            const QString deltaType = delta.value(QStringLiteral("type")).toString();
+            if (deltaType == QStringLiteral("text_delta"))
+            {
+                appendRawDelta(delta.value(QStringLiteral("text")).toString());
+            }
+            else if (deltaType == QStringLiteral("citations_delta"))
+            {
+                const QJsonObject citationObj = delta.value(QStringLiteral("citation")).toObject();
+                const QString url = citationObj.value(QStringLiteral("url")).toString().trimmed();
+                if (!url.isEmpty())
+                {
+                    m_usedWeb = true;
+                    appendCitation(
+                        &m_citations,
+                        &m_seenUrls,
+                        citationObj.value(QStringLiteral("title")).toString(),
+                        url,
+                        QStringLiteral("Anthropic Web Search"));
+                }
+            }
+            return true;
+        }
+
+        if (eventName == QStringLiteral("message_delta"))
+        {
+            const QString stopReason = root.value(QStringLiteral("delta"))
+                .toObject()
+                .value(QStringLiteral("stop_reason"))
+                .toString()
+                .trimmed();
+            if (stopReason == QStringLiteral("max_tokens"))
+            {
+                m_hitTokenLimit = true;
+            }
+            return true;
+        }
+
+        if (eventName == QStringLiteral("message_stop"))
+        {
+            m_done = true;
+            return true;
+        }
+
+        return true;
+    }
+
     return true;
 }
 
@@ -1135,7 +1487,27 @@ WebChatResponse WebStreamAccumulator::finalize(int httpStatus, QString *tailDelt
         return {false, usedWeb, {}, errorMsg, m_citations, httpStatus};
     }
 
-    return {true, usedWeb, cleanContent, {}, m_citations, httpStatus};
+    QVector<WebCitation> finalCitations = m_citations;
+    bool inferredFromContent = false;
+    QString sourceLabel = QStringLiteral("Web Search");
+    if (m_kind == WebProviderKind::AnthropicWebSearch)
+    {
+        sourceLabel = QStringLiteral("Anthropic Web Search");
+    }
+    else if (m_kind == WebProviderKind::GeminiGrounding)
+    {
+        sourceLabel = QStringLiteral("Google Search");
+    }
+    else if (m_kind == WebProviderKind::DeepSeekWebTools)
+    {
+        sourceLabel = QStringLiteral("DeepSeek Web Search");
+    }
+    else if (m_kind == WebProviderKind::OpenAIResponses || m_kind == WebProviderKind::OpenAIChatSearch)
+    {
+        sourceLabel = QStringLiteral("OpenAI Web Search");
+    }
+    applyInlineCitationFallback(cleanContent, sourceLabel, usedWeb, &finalCitations, &inferredFromContent);
+    return {true, usedWeb, cleanContent, {}, finalCitations, httpStatus, inferredFromContent};
 }
 
 QUrl buildOpenAIResponsesUrl(const AIConfig &config)
@@ -1273,6 +1645,11 @@ QUrl buildGeminiGroundingUrl(const AIConfig &config, bool stream)
     return url;
 }
 
+QUrl buildAnthropicWebSearchUrl(const AIConfig &config)
+{
+    return MultimodalMessageCodec::buildAnthropicMessagesUrl(config);
+}
+
 QJsonObject buildOpenAIResponsesPayload(const ChatRequest &request, const AIConfig &config, bool stream)
 {
     QStringList instructions;
@@ -1303,22 +1680,25 @@ QJsonObject buildOpenAIResponsesPayload(const ChatRequest &request, const AIConf
     webSearchTool.insert(QStringLiteral("type"), QStringLiteral("web_search"));
     tools.append(webSearchTool);
 
-    QJsonArray include;
-    include.append(QStringLiteral("web_search_call.action.sources"));
-
     QJsonObject payload;
     payload.insert(QStringLiteral("model"), config.model);
     payload.insert(QStringLiteral("input"), input);
     payload.insert(QStringLiteral("tools"), tools);
-    payload.insert(QStringLiteral("tool_choice"), QStringLiteral("auto"));
-    payload.insert(QStringLiteral("include"), include);
+    const QUrl endpointUrl(config.baseUrl.trimmed());
+    if (endpointUrl.isValid()
+        && endpointUrl.host().compare(QStringLiteral("api.openai.com"), Qt::CaseInsensitive) == 0)
+    {
+        QJsonArray include;
+        include.append(QStringLiteral("web_search_call.action.sources"));
+        payload.insert(QStringLiteral("include"), include);
+    }
     if (stream)
     {
         payload.insert(QStringLiteral("stream"), true);
     }
     if (MultimodalMessageCodec::modelSupportsSamplingTemperature(config.model))
     {
-        payload.insert(QStringLiteral("temperature"), config.temperature);
+        payload.insert(QStringLiteral("temperature"), MultimodalMessageCodec::effectiveSamplingTemperature(config));
     }
     payload.insert(QStringLiteral("max_output_tokens"), config.maxTokens);
     if (!instructions.isEmpty())
@@ -1328,12 +1708,21 @@ QJsonObject buildOpenAIResponsesPayload(const ChatRequest &request, const AIConf
     return payload;
 }
 
-QJsonObject buildOpenAIChatSearchPayload(const ChatRequest &request, const AIConfig &config, bool stream)
+QJsonObject buildOpenAIChatSearchPayload(
+    const ChatRequest &request,
+    const AIConfig &config,
+    bool stream,
+    bool includeWebSearchOptions)
 {
     QJsonObject payload;
     payload.insert(QStringLiteral("model"), config.model);
     payload.insert(QStringLiteral("messages"), openAIChatMessagesArray(request));
-    payload.insert(QStringLiteral("web_search_options"), QJsonObject());
+    if (includeWebSearchOptions)
+    {
+        QJsonObject webSearchOptions;
+        webSearchOptions.insert(QStringLiteral("search_context_size"), QStringLiteral("medium"));
+        payload.insert(QStringLiteral("web_search_options"), webSearchOptions);
+    }
     payload.insert(QStringLiteral("stream"), stream);
     payload.insert(QStringLiteral("max_tokens"), config.maxTokens);
     return payload;
@@ -1418,6 +1807,19 @@ QJsonObject buildGeminiGroundingPayload(const ChatRequest &request, const AIConf
     return payload;
 }
 
+QJsonObject buildAnthropicWebSearchPayload(const ChatRequest &request, const AIConfig &config, bool stream)
+{
+    QJsonObject payload = MultimodalMessageCodec::buildAnthropicMessagesPayload(request, config, stream);
+    QJsonArray tools;
+    QJsonObject webSearchTool;
+    webSearchTool.insert(QStringLiteral("type"), QStringLiteral("web_search_20250305"));
+    webSearchTool.insert(QStringLiteral("name"), QStringLiteral("web_search"));
+    webSearchTool.insert(QStringLiteral("max_uses"), 5);
+    tools.append(webSearchTool);
+    payload.insert(QStringLiteral("tools"), tools);
+    return payload;
+}
+
 WebChatResponse parseOpenAIResponsesBody(const QByteArray &body, int httpStatus, QString *jsonParseError)
 {
     QJsonObject root;
@@ -1451,6 +1853,7 @@ WebChatResponse parseOpenAIChatSearchBody(const QByteArray &body, int httpStatus
     QVector<WebCitation> citations;
     QSet<QString> seenUrls;
 
+    bool usedWeb = false;
     collectChatAnnotations(
         message.value(QStringLiteral("annotations")).toArray(),
         &citations,
@@ -1458,8 +1861,11 @@ WebChatResponse parseOpenAIChatSearchBody(const QByteArray &body, int httpStatus
         QStringLiteral("OpenAI Web Search"),
         false);
     collectRootCitationsArray(root, &citations, &seenUrls, QStringLiteral("OpenAI Web Search"));
+    collectGatewaySearchEvidence(root, &citations, &seenUrls, QStringLiteral("OpenAI Web Search"), &usedWeb);
+    collectGatewaySearchEvidence(choice, &citations, &seenUrls, QStringLiteral("OpenAI Web Search"), &usedWeb);
+    collectGatewaySearchEvidence(message, &citations, &seenUrls, QStringLiteral("OpenAI Web Search"), &usedWeb);
 
-    const bool usedWeb = !citations.isEmpty();
+    usedWeb = usedWeb || !citations.isEmpty();
     if (content.trimmed().isEmpty())
     {
         const QString errorMsg = choice.value(QStringLiteral("finish_reason")).toString().trimmed() == QStringLiteral("length")
@@ -1468,7 +1874,9 @@ WebChatResponse parseOpenAIChatSearchBody(const QByteArray &body, int httpStatus
         return {false, usedWeb, {}, errorMsg, citations, httpStatus};
     }
 
-    return {true, usedWeb, content, {}, citations, httpStatus};
+    bool inferredFromContent = false;
+    applyInlineCitationFallback(content, QStringLiteral("OpenAI Web Search"), usedWeb, &citations, &inferredFromContent);
+    return {true, usedWeb, content, {}, citations, httpStatus, inferredFromContent};
 }
 
 WebChatResponse parseDeepSeekWebToolsBody(const QByteArray &body, int httpStatus, QString *jsonParseError)
@@ -1579,5 +1987,71 @@ WebChatResponse parseGeminiGroundingBody(const QByteArray &body, int httpStatus,
     }
 
     return {true, usedWeb, content, {}, citations, httpStatus};
+}
+
+WebChatResponse parseAnthropicWebSearchBody(const QByteArray &body, int httpStatus, QString *jsonParseError)
+{
+    QJsonObject root;
+    WebChatResponse errorResponse;
+    if (!parseJsonObject(body, httpStatus, &root, &errorResponse, jsonParseError))
+    {
+        return errorResponse;
+    }
+
+    const QJsonArray contentBlocks = root.value(QStringLiteral("content")).toArray();
+    QString rawText;
+    QVector<WebCitation> citations;
+    QSet<QString> seenUrls;
+    bool usedWeb = false;
+
+    for (const QJsonValue &blockValue : contentBlocks)
+    {
+        if (!blockValue.isObject())
+        {
+            continue;
+        }
+
+        const QJsonObject block = blockValue.toObject();
+        const QString blockType = block.value(QStringLiteral("type")).toString();
+        if (blockType == QStringLiteral("server_tool_use")
+            && block.value(QStringLiteral("name")).toString() == QStringLiteral("web_search"))
+        {
+            usedWeb = true;
+            continue;
+        }
+
+        if (blockType == QStringLiteral("web_search_tool_result"))
+        {
+            usedWeb = true;
+            collectSourceObjectsRecursive(block, &citations, &seenUrls, QStringLiteral("Anthropic Web Search"));
+            continue;
+        }
+
+        if (blockType == QStringLiteral("text"))
+        {
+            const QString text = block.value(QStringLiteral("text")).toString();
+            if (!text.isEmpty())
+            {
+                rawText += text;
+            }
+            collectAnthropicCitations(block.value(QStringLiteral("citations")).toArray(), &citations, &seenUrls);
+        }
+    }
+
+    collectGatewaySearchEvidence(root, &citations, &seenUrls, QStringLiteral("Anthropic Web Search"), &usedWeb);
+    usedWeb = usedWeb || !citations.isEmpty();
+    const QString content = MultimodalMessageCodec::stripLeadingThinkBlocks(rawText);
+    if (content.trimmed().isEmpty())
+    {
+        const QString stopReason = root.value(QStringLiteral("stop_reason")).toString().trimmed();
+        const QString errorMsg = stopReason == QStringLiteral("max_tokens")
+            ? maxTokensExhaustedMessage()
+            : QStringLiteral("Anthropic 联网响应内容为空。");
+        return {false, usedWeb, {}, errorMsg, citations, httpStatus};
+    }
+
+    bool inferredFromContent = false;
+    applyInlineCitationFallback(content, QStringLiteral("Anthropic Web Search"), usedWeb, &citations, &inferredFromContent);
+    return {true, usedWeb, content, {}, citations, httpStatus, inferredFromContent};
 }
 }

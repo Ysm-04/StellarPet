@@ -19,6 +19,7 @@ namespace
 {
 constexpr int ToggleChatHotKeyId = 0x5101;
 constexpr int CaptureScreenHotKeyId = 0x5102;
+constexpr int ToggleVisibilityHotKeyId = 0x5103;
 
 bool isModifierOnlyKey(int key)
 {
@@ -232,6 +233,11 @@ QString DesktopShortcutController::defaultCaptureScreenShortcut()
     return QStringLiteral("Alt+S");
 }
 
+QString DesktopShortcutController::defaultToggleVisibilityShortcut()
+{
+    return QStringLiteral("Alt+H");
+}
+
 QString DesktopShortcutController::normalizeShortcutText(const QString &text)
 {
     const QString trimmed = text.trimmed();
@@ -320,23 +326,32 @@ void DesktopShortcutController::setActionCallback(DesktopShortcutAction action, 
         return;
     }
 
+    if (action == DesktopShortcutAction::TogglePetVisibility)
+    {
+        m_toggleVisibilityCallback = std::move(callback);
+        return;
+    }
+
     m_captureScreenCallback = std::move(callback);
 }
 
 void DesktopShortcutController::applyShortcuts(
     bool enabled,
     const QString &toggleChatShortcut,
-    const QString &captureShortcut)
+    const QString &captureShortcut,
+    const QString &toggleVisibilityShortcut)
 {
     unregisterAll();
 
     const QString normalizedToggle = normalizeShortcutText(toggleChatShortcut);
     const QString normalizedCapture = normalizeShortcutText(captureShortcut);
+    const QString normalizedVisibility = normalizeShortcutText(toggleVisibilityShortcut);
 
     if (!enabled)
     {
         m_toggleChatStatus = {false, false, false, normalizedToggle, QStringLiteral("全局快捷键已关闭")};
         m_captureScreenStatus = {false, false, false, normalizedCapture, QStringLiteral("全局快捷键已关闭")};
+        m_toggleVisibilityStatus = {false, false, false, normalizedVisibility, QStringLiteral("全局快捷键已关闭")};
         return;
     }
 
@@ -368,6 +383,35 @@ void DesktopShortcutController::applyShortcuts(
             QStringLiteral("框选识屏"),
             isOffscreenPlatform);
     }
+
+    if (!normalizedVisibility.isEmpty() && normalizedVisibility == normalizedToggle)
+    {
+        m_toggleVisibilityStatus = {
+            true,
+            false,
+            true,
+            normalizedVisibility,
+            QStringLiteral("隐藏/显示桌宠（%1）：与呼出对话快捷键重复").arg(normalizedVisibility)
+        };
+    }
+    else if (!normalizedVisibility.isEmpty() && normalizedVisibility == normalizedCapture)
+    {
+        m_toggleVisibilityStatus = {
+            true,
+            false,
+            true,
+            normalizedVisibility,
+            QStringLiteral("隐藏/显示桌宠（%1）：与框选识屏快捷键重复").arg(normalizedVisibility)
+        };
+    }
+    else
+    {
+        m_toggleVisibilityStatus = registerSlot(
+            ToggleVisibilityHotKeyId,
+            normalizedVisibility,
+            QStringLiteral("隐藏/显示桌宠"),
+            isOffscreenPlatform);
+    }
 }
 
 void DesktopShortcutController::unregisterAll()
@@ -375,24 +419,35 @@ void DesktopShortcutController::unregisterAll()
 #ifdef Q_OS_WIN
     UnregisterHotKey(nullptr, ToggleChatHotKeyId);
     UnregisterHotKey(nullptr, CaptureScreenHotKeyId);
+    UnregisterHotKey(nullptr, ToggleVisibilityHotKeyId);
 #endif
 }
 
 DesktopShortcutSlotStatus DesktopShortcutController::slotStatus(DesktopShortcutAction action) const
 {
-    return action == DesktopShortcutAction::ToggleChatInput
-        ? m_toggleChatStatus
-        : m_captureScreenStatus;
+    if (action == DesktopShortcutAction::ToggleChatInput)
+    {
+        return m_toggleChatStatus;
+    }
+    if (action == DesktopShortcutAction::TogglePetVisibility)
+    {
+        return m_toggleVisibilityStatus;
+    }
+    return m_captureScreenStatus;
 }
 
 QString DesktopShortcutController::statusSummary() const
 {
-    if (!m_toggleChatStatus.enabled && !m_captureScreenStatus.enabled)
+    if (!m_toggleChatStatus.enabled && !m_captureScreenStatus.enabled && !m_toggleVisibilityStatus.enabled)
     {
         return QStringLiteral("全局快捷键当前已关闭。");
     }
 
-    return QStringList{m_toggleChatStatus.message, m_captureScreenStatus.message}.join(QStringLiteral("；"));
+    return QStringList{
+        m_toggleChatStatus.message,
+        m_captureScreenStatus.message,
+        m_toggleVisibilityStatus.message
+    }.join(QStringLiteral("；"));
 }
 
 bool DesktopShortcutController::nativeEventFilter(const QByteArray &eventType, void *message, qintptr *result)
@@ -416,6 +471,14 @@ bool DesktopShortcutController::nativeEventFilter(const QByteArray &eventType, v
             if (hotKeyId == CaptureScreenHotKeyId && m_captureScreenCallback)
             {
                 const ActionCallback callback = m_captureScreenCallback;
+                QTimer::singleShot(0, [callback]() {
+                    callback();
+                });
+                return true;
+            }
+            if (hotKeyId == ToggleVisibilityHotKeyId && m_toggleVisibilityCallback)
+            {
+                const ActionCallback callback = m_toggleVisibilityCallback;
                 QTimer::singleShot(0, [callback]() {
                     callback();
                 });

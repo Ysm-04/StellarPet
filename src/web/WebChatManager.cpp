@@ -160,30 +160,41 @@ void WebChatManager::sendWebChatInternal(
     }
 
     m_currentConfig = runtimeConfig;
+    m_currentRequest = {request.chatRequest, runtimeConfig, webConfig};
     m_currentKind = capability.kind;
+    m_autoNegotiated = capability.autoNegotiated;
+    m_responsesFallbackAttempted = false;
+    m_chatOptionsFallbackAttempted = false;
+    m_omitChatSearchOptions = false;
     m_streamAccumulator.reset(capability.kind);
 
     if (capability.kind == WebProviderKind::OpenAIResponses)
     {
-        startOpenAIResponses({request.chatRequest, runtimeConfig, webConfig});
+        startOpenAIResponses(m_currentRequest);
         return;
     }
 
     if (capability.kind == WebProviderKind::OpenAIChatSearch)
     {
-        startOpenAIChatSearch({request.chatRequest, runtimeConfig, webConfig});
+        startOpenAIChatSearch(m_currentRequest);
         return;
     }
 
     if (capability.kind == WebProviderKind::DeepSeekWebTools)
     {
-        startDeepSeekWebTools({request.chatRequest, runtimeConfig, webConfig});
+        startDeepSeekWebTools(m_currentRequest);
         return;
     }
 
     if (capability.kind == WebProviderKind::GeminiGrounding)
     {
-        startGeminiGrounding({request.chatRequest, runtimeConfig, webConfig});
+        startGeminiGrounding(m_currentRequest);
+        return;
+    }
+
+    if (capability.kind == WebProviderKind::AnthropicWebSearch)
+    {
+        startAnthropicWebSearch(m_currentRequest);
         return;
     }
 
@@ -222,7 +233,11 @@ void WebChatManager::startOpenAIChatSearch(const WebChatRequest &request)
 {
     const QUrl url = WebProtocolCodec::buildOpenAIChatUrl(request.aiConfig);
     const QByteArray payload = QJsonDocument(
-        WebProtocolCodec::buildOpenAIChatSearchPayload(request.chatRequest, request.aiConfig, m_streaming))
+        WebProtocolCodec::buildOpenAIChatSearchPayload(
+            request.chatRequest,
+            request.aiConfig,
+            m_streaming,
+            !m_omitChatSearchOptions))
         .toJson(QJsonDocument::Compact);
     startRequest(url, payload, request.chatRequest.messages.size(), QByteArray("Bearer ") + request.aiConfig.apiKey.toUtf8());
 }
@@ -245,6 +260,15 @@ void WebChatManager::startGeminiGrounding(const WebChatRequest &request)
     startRequest(url, payload, request.chatRequest.messages.size());
 }
 
+void WebChatManager::startAnthropicWebSearch(const WebChatRequest &request)
+{
+    const QUrl url = WebProtocolCodec::buildAnthropicWebSearchUrl(request.aiConfig);
+    const QByteArray payload = QJsonDocument(
+        WebProtocolCodec::buildAnthropicWebSearchPayload(request.chatRequest, request.aiConfig, m_streaming))
+        .toJson(QJsonDocument::Compact);
+    startRequest(url, payload, request.chatRequest.messages.size());
+}
+
 void WebChatManager::startRequest(const QUrl &url, const QByteArray &payload, int messageCount, const QByteArray &authorizationHeader)
 {
     if (!url.isValid())
@@ -263,6 +287,11 @@ void WebChatManager::startRequest(const QUrl &url, const QByteArray &payload, in
     if (m_currentKind == WebProviderKind::GeminiGrounding)
     {
         networkRequest.setRawHeader("x-goog-api-key", m_currentConfig.apiKey.toUtf8());
+    }
+    if (m_currentKind == WebProviderKind::AnthropicWebSearch)
+    {
+        networkRequest.setRawHeader("x-api-key", m_currentConfig.apiKey.toUtf8());
+        networkRequest.setRawHeader("anthropic-version", "2023-06-01");
     }
     if (m_streaming)
     {
@@ -370,6 +399,99 @@ bool WebChatManager::processStreamBuffer()
     }
 }
 
+bool WebChatManager::tryFallbackWebRequest(int httpStatus, const QString &errorMessage)
+{
+    if (m_callback == nullptr || m_streamAccumulator.hasContent())
+    {
+        return false;
+    }
+
+    if (httpStatus == 401 || httpStatus == 403 || httpStatus == 429)
+    {
+        return false;
+    }
+
+    const QString lowerMsg = errorMessage.toLower();
+    const bool optionRejected = lowerMsg.contains(QStringLiteral("web_search_options"))
+        || lowerMsg.contains(QStringLiteral("unrecognized"))
+        || lowerMsg.contains(QStringLiteral("unknown"))
+        || lowerMsg.contains(QStringLiteral("extra_forbidden"))
+        || lowerMsg.contains(QStringLiteral("extra inputs"))
+        || lowerMsg.contains(QStringLiteral("unsupported"))
+        || lowerMsg.contains(QStringLiteral("not supported"))
+        || lowerMsg.contains(QStringLiteral("not found"))
+        || lowerMsg.contains(QStringLiteral("invalid field"))
+        || lowerMsg.contains(QStringLiteral("invalid parameter"))
+        || lowerMsg.contains(QStringLiteral("tool_choice"))
+        || lowerMsg.contains(QStringLiteral("literal_error"))
+        || lowerMsg.contains(QStringLiteral("unexpected"));
+
+    WebProviderKind nextKind = WebProviderKind::None;
+    bool nextOmitOptions = false;
+    if (m_currentKind == WebProviderKind::OpenAIResponses
+        && m_autoNegotiated
+        && !m_responsesFallbackAttempted)
+    {
+        const bool stage1Retryable = httpStatus == 400
+            || httpStatus == 404
+            || httpStatus == 405
+            || httpStatus == 415
+            || httpStatus == 422
+            || httpStatus == 500
+            || httpStatus == 501
+            || httpStatus == 200
+            || optionRejected;
+        if (!stage1Retryable)
+        {
+            return false;
+        }
+        m_responsesFallbackAttempted = true;
+        nextKind = WebProviderKind::OpenAIChatSearch;
+        nextOmitOptions = false;
+    }
+    else if (m_currentKind == WebProviderKind::OpenAIChatSearch
+        && !m_omitChatSearchOptions
+        && !m_chatOptionsFallbackAttempted
+        && (m_autoNegotiated || optionRejected))
+    {
+        const bool stage2Retryable = httpStatus == 400
+            || httpStatus == 422
+            || ((httpStatus == 0 || httpStatus == 200) && optionRejected);
+        if (!stage2Retryable)
+        {
+            return false;
+        }
+        m_chatOptionsFallbackAttempted = true;
+        nextKind = WebProviderKind::OpenAIChatSearch;
+        nextOmitOptions = true;
+    }
+    else
+    {
+        return false;
+    }
+
+    const bool streamMode = m_streaming;
+    QPointer<QNetworkReply> oldReply = m_currentReply;
+    Logger::info(QStringLiteral("Web chat protocol fallback triggered: from=%1 to=%2 omitOptions=%3 httpStatus=%4")
+        .arg(WebCapabilityDetector::providerKindName(m_currentKind),
+             WebCapabilityDetector::providerKindName(nextKind),
+             nextOmitOptions ? QStringLiteral("true") : QStringLiteral("false"))
+        .arg(httpStatus));
+
+    clearReply();
+    if (!oldReply.isNull())
+    {
+        oldReply->abort();
+    }
+
+    m_streaming = streamMode;
+    m_currentKind = nextKind;
+    m_omitChatSearchOptions = nextOmitOptions;
+    m_streamAccumulator.reset(nextKind);
+    startOpenAIChatSearch(m_currentRequest);
+    return true;
+}
+
 void WebChatManager::finishReply()
 {
     if (m_currentReply.isNull())
@@ -377,12 +499,12 @@ void WebChatManager::finishReply()
         return;
     }
 
-    QNetworkReply *reply = m_currentReply;
+    QPointer<QNetworkReply> reply = m_currentReply;
     WebChatResponse response;
     if (m_streaming)
     {
-        response = finishStreamingReply(reply);
-        if (m_currentReply.isNull())
+        response = finishStreamingReply(reply.data());
+        if (m_currentReply.isNull() || m_currentReply.data() != reply.data())
         {
             return;
         }
@@ -392,24 +514,33 @@ void WebChatManager::finishReply()
         const QByteArray body = reply->readAll();
         if (m_currentKind == WebProviderKind::OpenAIResponses)
         {
-            response = parseOpenAIResponse(reply, body);
+            response = parseOpenAIResponse(reply.data(), body);
         }
         else if (m_currentKind == WebProviderKind::OpenAIChatSearch)
         {
-            response = parseOpenAIChatSearchResponse(reply, body);
+            response = parseOpenAIChatSearchResponse(reply.data(), body);
         }
         else if (m_currentKind == WebProviderKind::DeepSeekWebTools)
         {
-            response = parseDeepSeekWebToolsResponse(reply, body);
+            response = parseDeepSeekWebToolsResponse(reply.data(), body);
         }
         else if (m_currentKind == WebProviderKind::GeminiGrounding)
         {
-            response = parseGeminiResponse(reply, body);
+            response = parseGeminiResponse(reply.data(), body);
+        }
+        else if (m_currentKind == WebProviderKind::AnthropicWebSearch)
+        {
+            response = parseAnthropicWebSearchResponse(reply.data(), body);
         }
         else
         {
             response = {false, false, {}, QStringLiteral("未知联网 Provider。"), {}, 0};
         }
+    }
+
+    if (!response.success && tryFallbackWebRequest(response.httpStatus, response.errorMessage))
+    {
+        return;
     }
 
     clearReply();
@@ -496,6 +627,10 @@ WebChatResponse WebChatManager::finishStreamingReply(QNetworkReply *reply)
         {
             fallback = parseGeminiResponse(reply, m_streamRawBody);
         }
+        else if (m_currentKind == WebProviderKind::AnthropicWebSearch)
+        {
+            fallback = parseAnthropicWebSearchResponse(reply, m_streamRawBody);
+        }
         else
         {
             fallback = {false, false, {}, QStringLiteral("未知联网 Provider。"), {}, httpStatus};
@@ -537,6 +672,11 @@ WebChatResponse WebChatManager::finishStreamingReply(QNetworkReply *reply)
 
 void WebChatManager::finishWithError(const QString &message, int httpStatus)
 {
+    if (tryFallbackWebRequest(httpStatus, message))
+    {
+        return;
+    }
+
     QPointer<QNetworkReply> reply = m_currentReply;
     const QUrl url = reply.isNull() ? QUrl() : reply->request().url();
     Logger::warning(QStringLiteral("Web chat request finished with error: %1 httpStatus=%2 error=\"%3\"")
@@ -632,4 +772,14 @@ WebChatResponse WebChatManager::parseGeminiResponse(QNetworkReply *reply, const 
         body,
         QStringLiteral("Gemini"),
         &WebProtocolCodec::parseGeminiGroundingBody);
+}
+
+WebChatResponse WebChatManager::parseAnthropicWebSearchResponse(QNetworkReply *reply, const QByteArray &body) const
+{
+    return parseProviderResponse(
+        m_currentConfig,
+        reply,
+        body,
+        QStringLiteral("Anthropic Web Search"),
+        &WebProtocolCodec::parseAnthropicWebSearchBody);
 }

@@ -1,5 +1,6 @@
 #include "ReminderSoundRepository.h"
 
+#include "../util/AppPaths.h"
 #include "../util/ResourcePaths.h"
 
 #include <QDataStream>
@@ -7,7 +8,6 @@
 #include <QFile>
 #include <QFileInfo>
 #include <QRegularExpression>
-#include <QStandardPaths>
 #include <QStringList>
 
 namespace
@@ -17,8 +17,7 @@ constexpr int MaxSoundDurationSeconds = 30;
 
 QString appDataPath()
 {
-    const QString path = QStandardPaths::writableLocation(QStandardPaths::AppDataLocation);
-    return path.isEmpty() ? QDir::currentPath() : path;
+    return AppPaths::dataDir();
 }
 
 QString sanitizedSoundId(QString value)

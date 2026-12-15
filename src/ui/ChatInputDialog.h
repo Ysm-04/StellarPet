@@ -34,6 +34,7 @@ public:
     QString message() const;
     QVector<ChatAttachment> attachments() const;
     bool webEnabled() const;
+    bool isWebToggleAvailable() const;
     QPoint bottomLeftAnchor() const;
     void setWebEnabled(bool enabled);
     void setWebToggleAvailable(bool available, const QString &toolTip = QString());

@@ -170,12 +170,38 @@ function Resolve-InnoCompiler {
     if (-not [string]::IsNullOrWhiteSpace($ExplicitPath)) {
         $candidatePaths += $ExplicitPath
     } else {
+        $command = Get-Command "ISCC.exe" -ErrorAction SilentlyContinue
+        if ($null -ne $command) {
+            $candidatePaths += $command.Source
+        }
+
         $candidatePaths += @(
+            (Join-Path $env:LOCALAPPDATA "Programs\Inno Setup 7\ISCC.exe"),
+            (Join-Path $env:LOCALAPPDATA "Programs\Inno Setup 6\ISCC.exe"),
             "D:\Inno Setup 7\ISCC.exe",
             "D:\Inno Setup 6\ISCC.exe",
             "C:\Program Files (x86)\Inno Setup 7\ISCC.exe",
-            "C:\Program Files (x86)\Inno Setup 6\ISCC.exe"
+            "C:\Program Files\Inno Setup 7\ISCC.exe",
+            "C:\Program Files (x86)\Inno Setup 6\ISCC.exe",
+            "C:\Program Files\Inno Setup 6\ISCC.exe"
         )
+
+        foreach ($regRoot in @(
+            "HKLM:\SOFTWARE\Microsoft\Windows\CurrentVersion\Uninstall\*",
+            "HKLM:\SOFTWARE\WOW6432Node\Microsoft\Windows\CurrentVersion\Uninstall\*",
+            "HKCU:\SOFTWARE\Microsoft\Windows\CurrentVersion\Uninstall\*"
+        )) {
+            $entries = Get-ItemProperty -Path $regRoot -ErrorAction SilentlyContinue |
+                Where-Object {
+                    $null -ne $_.PSObject.Properties['DisplayName'] -and
+                    $_.DisplayName -like "*Inno Setup*" -and
+                    $null -ne $_.PSObject.Properties['InstallLocation'] -and
+                    -not [string]::IsNullOrWhiteSpace($_.InstallLocation)
+                }
+            foreach ($entry in $entries) {
+                $candidatePaths += (Join-Path $entry.InstallLocation "ISCC.exe")
+            }
+        }
     }
 
     foreach ($candidatePath in $candidatePaths) {
@@ -299,7 +325,7 @@ $installerScriptPath = Join-Path $repoRoot "installer\StellarPet.iss"
 
 Assert-RequiredPath -Path $resolvedExePath -Description "StellarPet.exe"
 Assert-RequiredPath -Path $resolvedBridgeExePath -Description "StellarPetBridge.exe (build target StellarPetBridge or pass -BridgeExePath)"
-Assert-RequiredPath -Path (Join-Path $charactersRoot "shiroko\character.json") -Description "Default character package"
+Assert-RequiredPath -Path (Join-Path $charactersRoot "claude\character.json") -Description "Default character package"
 Assert-RequiredPath -Path (Join-Path $iconsRoot "app_icon.ico") -Description "Application icon"
 Assert-RequiredPath -Path (Join-Path $soundsRoot "reminders\reminder_default.wav") -Description "Default reminder sound"
 Assert-RequiredPath -Path $licensePath -Description "LICENSE"
@@ -402,13 +428,14 @@ $manifestPath = Join-Path $packageRoot "package_manifest.txt"
     "CreatedUtc: $((Get-Date).ToUniversalTime().ToString("o"))",
     "SourceExeSHA256: $((Get-FileHash -LiteralPath $resolvedExePath -Algorithm SHA256).Hash)",
     "SourceBridgeExeSHA256: $((Get-FileHash -LiteralPath $resolvedBridgeExePath -Algorithm SHA256).Hash)",
-    "Includes: StellarPet.exe, StellarPetBridge.exe, Qt/compiler runtime, Qt plugins including qwebp and video backends, resources, examples/agent_bridge, examples/character_webp, examples/character_alpha_video, third_party/webp notices/sources/recipe, offline user guide, deployment-report.json, LICENSE, README.md",
+    "Includes: StellarPet.exe, StellarPetBridge.exe, Qt/compiler runtime, Qt plugins including qwebp and video backends, resources, examples/agent_bridge, examples/character_webp, examples/character_alpha_video, third_party/webp notices/sources/recipe, offline user guide, deployment-report.json, LICENSE, README.md (ZIP package includes portable.flag)",
     "Excludes: developer tools, internal docs, reports, build, dist, .git, personal Agent configurations",
     "External Agent clients are installed separately; the DSH plugin uses its host's Node runtime.",
     "Verification: app-local normal/delay imports, x64 binaries, one Qt version, required plugins/assets, WebP dependency hashes and actual EXE WebP/H.264 alpha-video decoding plus bridge startup with empty PATH.",
     "Clean-machine GUI/HTTPS/audio and installer acceptance remain separate release checks."
 ) | Set-Content -LiteralPath $manifestPath -Encoding UTF8
 
+$portableFlagPath = Join-Path $packageRoot "portable.flag"
 if (-not $NoZip) {
     $zipPath = Join-Path $resolvedOutputRoot "$packageName.zip"
     Assert-ChildPath -Path $zipPath -ParentPath $resolvedOutputRoot -Description "ZIP package"
@@ -416,8 +443,20 @@ if (-not $NoZip) {
         Remove-Item -LiteralPath $zipPath -Force
     }
 
-    Compress-Archive -LiteralPath $packageRoot -DestinationPath $zipPath -Force
+    Set-Content -LiteralPath $portableFlagPath -Value "Remove this file to store data in %LOCALAPPDATA%\StellarPet instead of ./data." -Encoding UTF8
+    try {
+        Compress-Archive -LiteralPath $packageRoot -DestinationPath $zipPath -Force
+    }
+    finally {
+        if (Test-Path -LiteralPath $portableFlagPath) {
+            Remove-Item -LiteralPath $portableFlagPath -Force
+        }
+    }
     Write-Host "ZIP package: $zipPath"
+}
+
+if (Test-Path -LiteralPath $portableFlagPath) {
+    Remove-Item -LiteralPath $portableFlagPath -Force
 }
 
 if ($BuildInstaller) {

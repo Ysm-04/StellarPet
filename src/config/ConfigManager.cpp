@@ -1,18 +1,19 @@
 #include "ConfigManager.h"
 
 #include "../system/DesktopShortcutController.h"
+#include "../util/AppPaths.h"
 #include "../util/Logger.h"
 
 #include <QDateTime>
 #include <QDir>
 #include <QFile>
 #include <QFileInfo>
+#include <QJsonArray>
 #include <QJsonDocument>
 #include <QJsonObject>
 #include <QJsonParseError>
 #include <QJsonValue>
 #include <QSaveFile>
-#include <QStandardPaths>
 #include <QtGlobal>
 
 namespace
@@ -21,7 +22,6 @@ const QString AppConfigFileName = QStringLiteral("app_config.json");
 const QString AIConfigFileName = QStringLiteral("ai_config.json");
 const QString ConversationHistoryFileName = QStringLiteral("conversation_history.json");
 const QString LongTermMemoryFileName = QStringLiteral("long_term_memory.json");
-const QString CharacterPersonasFileName = QStringLiteral("character_personas.json");
 
 QJsonObject windowObjectFromConfig(const AppConfig &config)
 {
@@ -126,16 +126,14 @@ QJsonObject agentBridgeObjectFromConfig(const AppConfig &config)
 
 QString normalizedVisionProviderMode(const QString &value)
 {
-    const QString lowered = value.trimmed().toLower();
-    if (lowered == QStringLiteral("openai")
-        || lowered == QStringLiteral("google")
-        || lowered == QStringLiteral("deepseek")
-        || lowered == QStringLiteral("custom"))
+    const QString trimmed = value.trimmed().toLower();
+    if (trimmed.isEmpty() || trimmed == QStringLiteral("follow"))
     {
-        return lowered;
+        return QStringLiteral("follow");
     }
 
-    return QStringLiteral("follow");
+    const QString normalized = normalizeAIProviderId(trimmed);
+    return isValidAIProviderId(normalized) ? normalized : QStringLiteral("follow");
 }
 
 QJsonObject visionAndShortcutsObjectFromConfig(const AppConfig &config)
@@ -144,6 +142,7 @@ QJsonObject visionAndShortcutsObjectFromConfig(const AppConfig &config)
     obj.insert(QStringLiteral("enableGlobalShortcuts"), config.enableGlobalShortcuts);
     obj.insert(QStringLiteral("toggleChatShortcut"), config.toggleChatShortcut.trimmed());
     obj.insert(QStringLiteral("captureScreenShortcut"), config.captureScreenShortcut.trimmed());
+    obj.insert(QStringLiteral("toggleVisibilityShortcut"), config.toggleVisibilityShortcut.trimmed());
     obj.insert(QStringLiteral("visionProviderMode"), normalizedVisionProviderMode(config.visionProviderMode));
     obj.insert(QStringLiteral("visionModelOverride"), config.visionModelOverride.trimmed());
     return obj;
@@ -151,21 +150,20 @@ QJsonObject visionAndShortcutsObjectFromConfig(const AppConfig &config)
 
 QString normalizedProviderName(const QString &provider)
 {
-    const QString normalized = provider.trimmed().toLower();
-    return normalized.isEmpty() ? QStringLiteral("custom") : normalized;
-}
-
-bool isRemovedProviderName(const QString &provider)
-{
-    const QString normalized = provider.trimmed().toLower();
-    return normalized == QStringLiteral("claude")
-        || normalized == QStringLiteral("calude");
+    const QString normalized = normalizeAIProviderId(provider);
+    return isValidAIProviderId(normalized) ? normalized : QStringLiteral("custom");
 }
 
 QJsonObject objectFromAIProviderConfig(const AIConfig &config)
 {
+    const QString provider = normalizedProviderName(config.provider);
     QJsonObject root;
-    root.insert(QStringLiteral("provider"), normalizedProviderName(config.provider));
+    root.insert(QStringLiteral("provider"), provider);
+    const QString customName = config.displayName.trimmed().left(40);
+    if (isCustomAIProviderId(provider) && !customName.isEmpty())
+    {
+        root.insert(QStringLiteral("displayName"), customName);
+    }
     root.insert(QStringLiteral("protocol"), config.protocol);
     root.insert(QStringLiteral("baseUrl"), config.baseUrl);
     root.insert(QStringLiteral("model"), config.model);
@@ -181,6 +179,26 @@ QJsonObject objectFromAIProviderConfig(const AIConfig &config)
     root.insert(QStringLiteral("timeoutMs"), config.timeoutMs);
     root.insert(QStringLiteral("temperature"), config.temperature);
     root.insert(QStringLiteral("maxTokens"), config.maxTokens);
+    const QStringList favorites = sanitizeAIModelList(config.favoriteModels, MaxFavoriteAIModels);
+    if (!favorites.isEmpty())
+    {
+        QJsonArray favArray;
+        for (const QString &model : favorites)
+        {
+            favArray.append(model);
+        }
+        root.insert(QStringLiteral("favoriteModels"), favArray);
+    }
+    const QStringList cached = sanitizeAIModelList(config.cachedModels, MaxCachedAIModels);
+    if (!cached.isEmpty())
+    {
+        QJsonArray cacheArray;
+        for (const QString &model : cached)
+        {
+            cacheArray.append(model);
+        }
+        root.insert(QStringLiteral("cachedModels"), cacheArray);
+    }
     return root;
 }
 
@@ -190,11 +208,6 @@ QJsonObject objectFromAIConfigStore(const AIConfigStore &store)
     for (auto iterator = store.providers.constBegin(); iterator != store.providers.constEnd(); ++iterator)
     {
         const QString provider = normalizedProviderName(iterator.key());
-        if (isRemovedProviderName(provider))
-        {
-            continue;
-        }
-
         AIConfig config = iterator.value();
         config.provider = provider;
         providers.insert(provider, objectFromAIProviderConfig(config));
@@ -202,17 +215,20 @@ QJsonObject objectFromAIConfigStore(const AIConfigStore &store)
 
     QJsonObject root;
     const QString activeProvider = normalizedProviderName(store.activeProvider);
-    root.insert(
-        QStringLiteral("activeProvider"),
-        isRemovedProviderName(activeProvider) ? QStringLiteral("custom") : activeProvider);
+    root.insert(QStringLiteral("activeProvider"), activeProvider);
     root.insert(QStringLiteral("providers"), providers);
     return root;
 }
 
 AIConfig aiProviderConfigFromObject(const QString &provider, const QJsonObject &root)
 {
-    AIConfig config = defaultAIConfigForProvider(provider);
-    config.provider = provider;
+    const QString normalizedProvider = normalizedProviderName(provider);
+    AIConfig config = defaultAIConfigForProvider(normalizedProvider);
+    config.provider = normalizedProvider;
+    if (isCustomAIProviderId(normalizedProvider))
+    {
+        config.displayName = root.value(QStringLiteral("displayName")).toString().trimmed().left(40);
+    }
     config.protocol = root.value(QStringLiteral("protocol")).toString(config.protocol);
     config.baseUrl = root.value(QStringLiteral("baseUrl")).toString(config.baseUrl);
     config.model = root.value(QStringLiteral("model")).toString(config.model);
@@ -228,6 +244,20 @@ AIConfig aiProviderConfigFromObject(const QString &provider, const QJsonObject &
     config.timeoutMs = root.value(QStringLiteral("timeoutMs")).toInt(config.timeoutMs);
     config.temperature = root.value(QStringLiteral("temperature")).toDouble(config.temperature);
     config.maxTokens = root.value(QStringLiteral("maxTokens")).toInt(config.maxTokens);
+    const auto readStringList = [](const QJsonArray &array, int maxCount) {
+        QStringList raw;
+        raw.reserve(array.size());
+        for (const QJsonValue &val : array)
+        {
+            if (val.isString())
+            {
+                raw.append(val.toString());
+            }
+        }
+        return sanitizeAIModelList(raw, maxCount);
+    };
+    config.favoriteModels = readStringList(root.value(QStringLiteral("favoriteModels")).toArray(), MaxFavoriteAIModels);
+    config.cachedModels = readStringList(root.value(QStringLiteral("cachedModels")).toArray(), MaxCachedAIModels);
     return config;
 }
 
@@ -500,6 +530,19 @@ AppConfig ConfigManager::loadAppConfig() const
             config.captureScreenShortcut = normalized.isEmpty() ? config.captureScreenShortcut : normalized;
         }
     }
+    if (visionAndShortcuts.contains(QStringLiteral("toggleVisibilityShortcut")))
+    {
+        const QString rawHide = visionAndShortcuts.value(QStringLiteral("toggleVisibilityShortcut")).toString().trimmed();
+        if (rawHide.isEmpty())
+        {
+            config.toggleVisibilityShortcut.clear();
+        }
+        else
+        {
+            const QString normalized = DesktopShortcutController::normalizeShortcutText(rawHide);
+            config.toggleVisibilityShortcut = normalized.isEmpty() ? config.toggleVisibilityShortcut : normalized;
+        }
+    }
     if (visionAndShortcuts.contains(QStringLiteral("visionProviderMode")))
     {
         config.visionProviderMode = normalizedVisionProviderMode(
@@ -541,12 +584,6 @@ AIConfigStore ConfigManager::loadAIConfigStore() const
 
     const QJsonObject root = document.object();
     store.activeProvider = normalizedProviderName(root.value(QStringLiteral("activeProvider")).toString(store.activeProvider));
-    bool removedLegacyProviderConfig = false;
-    if (isRemovedProviderName(store.activeProvider))
-    {
-        store.activeProvider = QStringLiteral("custom");
-        removedLegacyProviderConfig = true;
-    }
 
     const QJsonObject providers = root.value(QStringLiteral("providers")).toObject();
     for (auto iterator = providers.constBegin(); iterator != providers.constEnd(); ++iterator)
@@ -557,22 +594,7 @@ AIConfigStore ConfigManager::loadAIConfigStore() const
         }
 
         const QString provider = normalizedProviderName(iterator.key());
-        const QString declaredProvider = normalizedProviderName(
-            iterator.value().toObject().value(QStringLiteral("provider")).toString(provider));
-        if (isRemovedProviderName(provider) || isRemovedProviderName(declaredProvider))
-        {
-            removedLegacyProviderConfig = true;
-            continue;
-        }
-
         store.providers.insert(provider, aiProviderConfigFromObject(provider, iterator.value().toObject()));
-    }
-
-    if (removedLegacyProviderConfig)
-    {
-        file.close();
-        Logger::info(QStringLiteral("Removed legacy AI provider config."));
-        saveAIConfigStore(store);
     }
 
     return store;
@@ -594,6 +616,27 @@ bool ConfigManager::saveAppConfig(const AppConfig &config) const
     }
 
     QJsonObject root;
+    QFile existingFile(appConfigPath());
+    if (existingFile.exists() && existingFile.open(QIODevice::ReadOnly))
+    {
+        QJsonParseError parseError;
+        const QJsonDocument existingDoc = QJsonDocument::fromJson(existingFile.readAll(), &parseError);
+        existingFile.close();
+        if (parseError.error == QJsonParseError::NoError && existingDoc.isObject())
+        {
+            const QJsonObject existingRoot = existingDoc.object();
+            if (existingRoot.value(QStringLiteral("web")).isObject())
+            {
+                root.insert(QStringLiteral("web"), existingRoot.value(QStringLiteral("web")));
+            }
+            if (existingRoot.value(QStringLiteral("characterPersonas")).isObject())
+            {
+                root.insert(
+                    QStringLiteral("characterPersonas"),
+                    existingRoot.value(QStringLiteral("characterPersonas")));
+            }
+        }
+    }
     root.insert(QStringLiteral("window"), windowObjectFromConfig(config));
     root.insert(QStringLiteral("system"), systemObjectFromConfig(config));
     root.insert(QStringLiteral("performance"), performanceObjectFromConfig(config));
@@ -672,18 +715,12 @@ QString ConfigManager::longTermMemoryPath() const
 
 QString ConfigManager::characterPersonasPath() const
 {
-    return QDir(configDirectoryPath()).filePath(CharacterPersonasFileName);
+    return appConfigPath();
 }
 
 QString ConfigManager::configDirectoryPath() const
 {
-    const QString path = QStandardPaths::writableLocation(QStandardPaths::AppConfigLocation);
-    if (!path.isEmpty())
-    {
-        return path;
-    }
-
-    return QDir::currentPath();
+    return AppPaths::configDir();
 }
 
 void ConfigManager::backupBrokenConfig(const QString &filePath, const QString &configName) const

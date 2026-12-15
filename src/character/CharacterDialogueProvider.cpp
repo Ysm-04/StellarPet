@@ -102,7 +102,7 @@ QStringList CharacterDialogueProvider::builtInFallbackLines(CharacterDialogueSce
         return {
             QStringLiteral("嗯？找我有事吗？双击我可以开始聊天哦。"),
             QStringLiteral("我在桌面这里陪着你呢，有需要随时叫我。"),
-            QStringLiteral("想查天气或者设个小提醒吗？尽管交给我。"),
+            QStringLiteral("想聊聊代码、框选识屏还是整理思路？随时叫我就好。"),
             QStringLiteral("稍微活动一下肩膀吧，我会帮你守好桌面的。"),
         };
     case CharacterDialogueScene::Headpat:
@@ -127,7 +127,7 @@ QStringList CharacterDialogueProvider::builtInFallbackLines(CharacterDialogueSce
     case CharacterDialogueScene::GreetAfternoon:
         return {
             QStringLiteral("下午好，午后容易犯困，别忘了补充水分。"),
-            QStringLiteral("午后时光也请加油，需要提醒或查天气的话随时告诉我。"),
+            QStringLiteral("午后时光也请加油，遇到问题随时框选屏幕或叫我一起看看。"),
             QStringLiteral("下午好，忙完手头这一段可以稍微舒展一下哦。"),
         };
     case CharacterDialogueScene::GreetEvening:

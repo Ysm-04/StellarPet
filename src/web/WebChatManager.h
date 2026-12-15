@@ -41,6 +41,8 @@ private:
     void startOpenAIChatSearch(const WebChatRequest &request);
     void startDeepSeekWebTools(const WebChatRequest &request);
     void startGeminiGrounding(const WebChatRequest &request);
+    void startAnthropicWebSearch(const WebChatRequest &request);
+    bool tryFallbackWebRequest(int httpStatus, const QString &errorMessage);
     void startRequest(const QUrl &url, const QByteArray &payload, int messageCount, const QByteArray &authorizationHeader = {});
     void handleStreamReadyRead();
     bool processStreamBuffer();
@@ -54,6 +56,7 @@ private:
     WebChatResponse parseOpenAIChatSearchResponse(QNetworkReply *reply, const QByteArray &body) const;
     WebChatResponse parseDeepSeekWebToolsResponse(QNetworkReply *reply, const QByteArray &body) const;
     WebChatResponse parseGeminiResponse(QNetworkReply *reply, const QByteArray &body) const;
+    WebChatResponse parseAnthropicWebSearchResponse(QNetworkReply *reply, const QByteArray &body) const;
 
     QNetworkAccessManager m_networkManager;
     QPointer<QNetworkReply> m_currentReply;
@@ -64,9 +67,14 @@ private:
     WebChatCallback m_callback;
     WebProviderKind m_currentKind = WebProviderKind::None;
     AIConfig m_currentConfig;
+    WebChatRequest m_currentRequest;
     WebProtocolCodec::WebStreamAccumulator m_streamAccumulator;
     QByteArray m_streamBuffer;
     QByteArray m_streamRawBody;
     QByteArray m_currentSseEvent;
     bool m_streaming = false;
+    bool m_autoNegotiated = false;
+    bool m_responsesFallbackAttempted = false;
+    bool m_chatOptionsFallbackAttempted = false;
+    bool m_omitChatSearchOptions = false;
 };

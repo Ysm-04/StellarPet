@@ -2,8 +2,10 @@
 
 #include "CharacterPackageLoader.h"
 #include "CharacterMediaSpec.h"
+#include "CharacterZipArchive.h"
 #include "WebpAnimationBackend.h"
 #include "../config/ConfigManager.h"
+#include "../util/AppPaths.h"
 #include "../util/ResourcePaths.h"
 
 #include <QDateTime>
@@ -15,9 +17,12 @@
 #include <QJsonObject>
 #include <QJsonParseError>
 #include <QJsonValue>
+#include <QRandomGenerator>
 #include <QSet>
 #include <QStandardPaths>
 #include <QStringList>
+
+#include <utility>
 
 namespace
 {
@@ -34,13 +39,7 @@ bool setError(QString *errorMessage, const QString &message)
 
 QString fallbackUserDataPath()
 {
-    const QString appDataPath = QStandardPaths::writableLocation(QStandardPaths::AppDataLocation);
-    if (!appDataPath.isEmpty())
-    {
-        return appDataPath;
-    }
-
-    return QDir::currentPath();
+    return AppPaths::dataDir();
 }
 
 QString effectivePersonaStorePath(const QString &overrideFilePath)
@@ -389,7 +388,7 @@ QString CharacterPackageRepository::userCharactersRootPath()
 
 QString CharacterPackageRepository::defaultCharacterId()
 {
-    return QStringLiteral("shiroko");
+    return QStringLiteral("claude");
 }
 
 QString CharacterPackageRepository::defaultPackagePath()
@@ -507,16 +506,122 @@ QVector<CharacterPackageInfo> CharacterPackageRepository::availablePackages()
 CharacterPackageValidationResult CharacterPackageRepository::validatePackageDirectoryWithDetails(const QString &directoryPath)
 {
     CharacterPackageValidationResult result;
+    QString resolvedPath;
+    if (!resolvePackageDirectory(directoryPath, &resolvedPath, &result.errorMessage))
+    {
+        return result;
+    }
+
     result.valid = validateManifest(
-        QDir::cleanPath(directoryPath),
+        resolvedPath,
         &result.characterId,
         &result.displayName,
         &result.errorMessage);
     if (result.valid)
     {
-        result.warningMessage = bubbleAnchorWarning(QDir::cleanPath(directoryPath));
+        result.warningMessage = bubbleAnchorWarning(resolvedPath);
     }
     return result;
+}
+
+bool CharacterPackageRepository::resolvePackageDirectory(
+    const QString &sourceDirectoryPath,
+    QString *resolvedDirectoryPath,
+    QString *errorMessage)
+{
+    if (errorMessage != nullptr)
+    {
+        errorMessage->clear();
+    }
+
+    const QString cleanedInput = QDir::cleanPath(sourceDirectoryPath);
+    const QFileInfo inputInfo(cleanedInput);
+    if (!inputInfo.exists() || !inputInfo.isDir())
+    {
+        return setError(errorMessage, QStringLiteral("角色文件夹不存在。"));
+    }
+    if (inputInfo.isSymLink() || inputInfo.isJunction())
+    {
+        return setError(errorMessage, QStringLiteral("角色文件夹不能是符号链接或目录联接。"));
+    }
+
+    const QDir rootDir(cleanedInput);
+    const QFileInfo rootManifest(rootDir.filePath(QStringLiteral("character.json")));
+    if (rootManifest.exists())
+    {
+        if (rootManifest.isSymLink())
+        {
+            return setError(errorMessage, QStringLiteral("character.json 不能是符号链接。"));
+        }
+        if (!rootManifest.isFile())
+        {
+            return setError(errorMessage, QStringLiteral("character.json 不是有效文件。"));
+        }
+        if (resolvedDirectoryPath != nullptr)
+        {
+            *resolvedDirectoryPath = cleanedInput;
+        }
+        return true;
+    }
+
+    const QFileInfoList entries = rootDir.entryInfoList(
+        QDir::Dirs | QDir::Files | QDir::Hidden | QDir::System | QDir::NoDotAndDotDot,
+        QDir::Name);
+    QFileInfoList candidateDirs;
+    bool hasOtherRegularFile = false;
+
+    for (const QFileInfo &entry : entries)
+    {
+        if (CharacterZipArchive::isSystemMetadataPath(entry.fileName()))
+        {
+            continue;
+        }
+
+        if (entry.isSymLink() || entry.isJunction())
+        {
+            return setError(errorMessage, QStringLiteral("角色包中不允许包含符号链接或目录联接：") + entry.fileName());
+        }
+
+        if (entry.isDir())
+        {
+            candidateDirs.append(entry);
+        }
+        else
+        {
+            hasOtherRegularFile = true;
+        }
+    }
+
+    if (!hasOtherRegularFile && candidateDirs.size() == 1)
+    {
+        const QString nestedPath = QDir::cleanPath(candidateDirs.first().absoluteFilePath());
+        const QFileInfo nestedManifest(QDir(nestedPath).filePath(QStringLiteral("character.json")));
+        if (nestedManifest.exists())
+        {
+            if (nestedManifest.isSymLink())
+            {
+                return setError(errorMessage, QStringLiteral("character.json 不能是符号链接。"));
+            }
+            if (!nestedManifest.isFile())
+            {
+                return setError(errorMessage, QStringLiteral("character.json 不是有效文件。"));
+            }
+            if (resolvedDirectoryPath != nullptr)
+            {
+                *resolvedDirectoryPath = nestedPath;
+            }
+            return true;
+        }
+    }
+
+    if (candidateDirs.size() > 1)
+    {
+        return setError(
+            errorMessage,
+            QStringLiteral("所选目录顶层缺少 character.json 且包含多个子文件夹，请选择直接包含 character.json 的角色目录。"));
+    }
+
+    return setError(errorMessage, QStringLiteral("缺少 character.json。"));
 }
 
 bool CharacterPackageRepository::validatePackageDirectory(
@@ -525,7 +630,12 @@ bool CharacterPackageRepository::validatePackageDirectory(
     QString *displayName,
     QString *errorMessage)
 {
-    return validateManifest(QDir::cleanPath(directoryPath), characterId, displayName, errorMessage);
+    QString resolvedPath;
+    if (!resolvePackageDirectory(directoryPath, &resolvedPath, errorMessage))
+    {
+        return false;
+    }
+    return validateManifest(resolvedPath, characterId, displayName, errorMessage);
 }
 
 bool CharacterPackageRepository::importPackageDirectory(
@@ -534,9 +644,15 @@ bool CharacterPackageRepository::importPackageDirectory(
     QString *importedCharacterId,
     QString *errorMessage)
 {
+    QString resolvedPath;
+    if (!resolvePackageDirectory(sourceDirectoryPath, &resolvedPath, errorMessage))
+    {
+        return false;
+    }
+
     QString characterId;
     QString displayName;
-    if (!validatePackageDirectory(sourceDirectoryPath, &characterId, &displayName, errorMessage))
+    if (!validateManifest(resolvedPath, &characterId, &displayName, errorMessage))
     {
         return false;
     }
@@ -547,7 +663,7 @@ bool CharacterPackageRepository::importPackageDirectory(
     }
 
     const QString targetPath = userPackagePath(characterId);
-    const QString sourcePath = QDir::cleanPath(sourceDirectoryPath);
+    const QString sourcePath = QDir::cleanPath(resolvedPath);
     if (sourcePath == QDir::cleanPath(targetPath))
     {
         if (importedCharacterId != nullptr)
@@ -584,6 +700,111 @@ bool CharacterPackageRepository::importPackageDirectory(
         *importedCharacterId = characterId;
     }
     return true;
+}
+
+PreparedCharacterArchive::~PreparedCharacterArchive()
+{
+    cleanup();
+}
+
+PreparedCharacterArchive::PreparedCharacterArchive(PreparedCharacterArchive &&other) noexcept
+    : stagingRootPath(std::move(other.stagingRootPath))
+    , resolvedPackagePath(std::move(other.resolvedPackagePath))
+    , validation(std::move(other.validation))
+{
+    other.stagingRootPath.clear();
+    other.resolvedPackagePath.clear();
+}
+
+PreparedCharacterArchive &PreparedCharacterArchive::operator=(PreparedCharacterArchive &&other) noexcept
+{
+    if (this != &other)
+    {
+        cleanup();
+        stagingRootPath = std::move(other.stagingRootPath);
+        resolvedPackagePath = std::move(other.resolvedPackagePath);
+        validation = std::move(other.validation);
+        other.stagingRootPath.clear();
+        other.resolvedPackagePath.clear();
+    }
+    return *this;
+}
+
+void PreparedCharacterArchive::cleanup()
+{
+    if (!stagingRootPath.isEmpty())
+    {
+        QDir(stagingRootPath).removeRecursively();
+        stagingRootPath.clear();
+    }
+    resolvedPackagePath.clear();
+}
+
+PreparedCharacterArchive CharacterPackageRepository::preparePackageArchive(const QString &archiveFilePath)
+{
+    PreparedCharacterArchive prepared;
+
+    QString baseStagingParent = userCharactersRootPath();
+    QDir parentDir(baseStagingParent);
+    if (!parentDir.exists() && !QDir().mkpath(baseStagingParent))
+    {
+        baseStagingParent = QStandardPaths::writableLocation(QStandardPaths::TempLocation);
+    }
+
+    const QString stamp = QDateTime::currentDateTime().toString(QStringLiteral("yyyyMMdd-HHmmss-zzz"));
+    const quint32 randSuffix = QRandomGenerator::global()->generate();
+    const QString stagingPath = QDir(baseStagingParent).filePath(
+        QStringLiteral(".zip-staging-%1-%2").arg(stamp).arg(randSuffix, 8, 16, QLatin1Char('0')));
+    QDir(stagingPath).removeRecursively();
+
+    QString extractError;
+    if (!CharacterZipArchive::extractToDirectory(archiveFilePath, stagingPath, &extractError))
+    {
+        QDir(stagingPath).removeRecursively();
+        prepared.validation.valid = false;
+        prepared.validation.errorMessage = extractError;
+        return prepared;
+    }
+
+    prepared.stagingRootPath = stagingPath;
+    QString resolveError;
+    if (!resolvePackageDirectory(stagingPath, &prepared.resolvedPackagePath, &resolveError))
+    {
+        prepared.cleanup();
+        prepared.validation.valid = false;
+        prepared.validation.errorMessage = resolveError;
+        return prepared;
+    }
+
+    prepared.validation = validatePackageDirectoryWithDetails(prepared.resolvedPackagePath);
+    if (!prepared.validation.valid)
+    {
+        prepared.cleanup();
+    }
+    return prepared;
+}
+
+bool CharacterPackageRepository::importPackageArchive(
+    const QString &archiveFilePath,
+    bool overwrite,
+    QString *importedCharacterId,
+    QString *errorMessage)
+{
+    PreparedCharacterArchive prepared = preparePackageArchive(archiveFilePath);
+    if (!prepared.validation.valid)
+    {
+        return setError(
+            errorMessage,
+            prepared.validation.errorMessage.isEmpty()
+                ? QStringLiteral("角色压缩包验证未通过。")
+                : prepared.validation.errorMessage);
+    }
+
+    return importPackageDirectory(
+        prepared.resolvedPackagePath,
+        overwrite,
+        importedCharacterId,
+        errorMessage);
 }
 
 bool CharacterPackageRepository::exportPackageDirectory(

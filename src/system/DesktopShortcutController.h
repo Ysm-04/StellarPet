@@ -9,7 +9,8 @@
 enum class DesktopShortcutAction
 {
     ToggleChatInput,
-    CaptureScreenRegion
+    CaptureScreenRegion,
+    TogglePetVisibility
 };
 
 struct DesktopShortcutSlotStatus
@@ -31,11 +32,16 @@ public:
 
     static QString defaultToggleChatShortcut();
     static QString defaultCaptureScreenShortcut();
+    static QString defaultToggleVisibilityShortcut();
     static QString normalizeShortcutText(const QString &text);
     static bool validateShortcutText(const QString &text, QString *errorMessage = nullptr);
 
     void setActionCallback(DesktopShortcutAction action, ActionCallback callback);
-    void applyShortcuts(bool enabled, const QString &toggleChatShortcut, const QString &captureShortcut);
+    void applyShortcuts(
+        bool enabled,
+        const QString &toggleChatShortcut,
+        const QString &captureShortcut,
+        const QString &toggleVisibilityShortcut = defaultToggleVisibilityShortcut());
     void unregisterAll();
 
     DesktopShortcutSlotStatus slotStatus(DesktopShortcutAction action) const;
@@ -52,7 +58,9 @@ private:
 
     ActionCallback m_toggleChatCallback;
     ActionCallback m_captureScreenCallback;
+    ActionCallback m_toggleVisibilityCallback;
     DesktopShortcutSlotStatus m_toggleChatStatus;
     DesktopShortcutSlotStatus m_captureScreenStatus;
+    DesktopShortcutSlotStatus m_toggleVisibilityStatus;
     bool m_filterInstalled = false;
 };

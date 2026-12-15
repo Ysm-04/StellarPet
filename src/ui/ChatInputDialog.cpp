@@ -274,6 +274,11 @@ bool ChatInputDialog::webEnabled() const
         && m_webToggleCheckBox->isChecked();
 }
 
+bool ChatInputDialog::isWebToggleAvailable() const
+{
+    return m_webToggleCheckBox != nullptr && m_webToggleCheckBox->isEnabled();
+}
+
 void ChatInputDialog::setWebEnabled(bool enabled)
 {
     if (m_webToggleCheckBox)

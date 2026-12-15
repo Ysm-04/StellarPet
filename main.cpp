@@ -8,9 +8,11 @@
 #include <QObject>
 #include <QString>
 #include <QDir>
-#include <QTextStream>
 #include <QEventLoop>
+#include <QMessageBox>
+#include <QTextStream>
 #include <QTimer>
+#include "src/agent_bridge/AgentHookManager.h"
 #include "src/character/WebpAnimationBackend.h"
 #include "src/character/AlphaVideoBackend.h"
 
@@ -19,21 +21,24 @@
 #include "src/system/StartupManager.h"
 #include "src/tray/TrayController.h"
 #include "src/ui/PetWindow.h"
+#include "src/util/AppPaths.h"
 #include "src/util/Logger.h"
 #include "src/util/ResourcePaths.h"
 
 namespace
 {
 const QString SingleInstanceServerName = QStringLiteral("Make.StellarPet.SingleInstance");
+const QString LegacySingleInstanceServerName = QStringLiteral("Make.QtDesktopPet.SingleInstance");
 const QByteArray ActivateMessage("activate\n");
 constexpr int SingleInstanceConnectTimeoutMs = 500;
+constexpr int LegacySingleInstanceConnectTimeoutMs = 200;
 constexpr int SingleInstanceWriteTimeoutMs = 500;
 
-bool notifyRunningInstance()
+bool notifyServerInstance(const QString &serverName, int connectTimeoutMs)
 {
     QLocalSocket socket;
-    socket.connectToServer(SingleInstanceServerName, QIODevice::WriteOnly);
-    if (!socket.waitForConnected(SingleInstanceConnectTimeoutMs))
+    socket.connectToServer(serverName, QIODevice::WriteOnly);
+    if (!socket.waitForConnected(connectTimeoutMs))
     {
         return false;
     }
@@ -43,6 +48,67 @@ bool notifyRunningInstance()
     socket.waitForBytesWritten(SingleInstanceWriteTimeoutMs);
     socket.disconnectFromServer();
     return true;
+}
+
+bool notifyRunningInstance()
+{
+    return notifyServerInstance(SingleInstanceServerName, SingleInstanceConnectTimeoutMs);
+}
+
+bool notifyLegacyRunningInstance()
+{
+    return notifyServerInstance(LegacySingleInstanceServerName, LegacySingleInstanceConnectTimeoutMs);
+}
+
+int runCleanupAgentHooksCli()
+{
+    const AgentHookTarget targets[] = {
+        AgentHookTarget::Codex,
+        AgentHookTarget::Antigravity,
+        AgentHookTarget::Dsh,
+    };
+    const QString expectedBridge = AgentHookManager::defaultBridgeExecutablePath(QCoreApplication::applicationDirPath());
+    for (const AgentHookTarget target : targets)
+    {
+        const AgentHookStatus status = AgentHookManager::inspect(target, expectedBridge);
+        if (status.state != AgentHookInstallState::NotDetected && status.state != AgentHookInstallState::NotInstalled)
+        {
+            AgentHookManager::uninstall(target);
+        }
+    }
+    return 0;
+}
+
+int runUpgradeLegacyHooksCli()
+{
+    const QString appDir = QCoreApplication::applicationDirPath();
+    const QString expectedBridge = AgentHookManager::defaultBridgeExecutablePath(appDir);
+    const QString legacyBridge = QDir::cleanPath(QDir::fromNativeSeparators(
+        QDir(appDir).filePath(QStringLiteral("QtDesktopPetBridge.exe"))));
+
+    const AgentHookTarget targets[] = {
+        AgentHookTarget::Codex,
+        AgentHookTarget::Antigravity,
+        AgentHookTarget::Dsh,
+    };
+    for (const AgentHookTarget target : targets)
+    {
+        const AgentHookStatus status = AgentHookManager::inspect(target, expectedBridge);
+        const QString configuredBridge = QDir::cleanPath(QDir::fromNativeSeparators(status.configuredBridgePath));
+        if (configuredBridge.isEmpty() || configuredBridge.compare(legacyBridge, Qt::CaseInsensitive) != 0)
+        {
+            continue;
+        }
+        if (target == AgentHookTarget::Dsh)
+        {
+            AgentHookManager::installOrUpdateDsh(expectedBridge, status.detectedProfiles);
+        }
+        else
+        {
+            AgentHookManager::installOrUpdate(target, expectedBridge);
+        }
+    }
+    return 0;
 }
 }
 
@@ -105,13 +171,46 @@ int main(int argc, char *argv[])
     QApplication::setOrganizationName(QStringLiteral("StellarPet"));
     QApplication::setApplicationDisplayName(QStringLiteral("StellarPet"));
 
+    if (app.arguments().contains(QStringLiteral("--cleanup-agent-hooks")))
+    {
+        return runCleanupAgentHooksCli();
+    }
+    if (app.arguments().contains(QStringLiteral("--upgrade-legacy-hooks")))
+    {
+        return runUpgradeLegacyHooksCli();
+    }
+
     if (notifyRunningInstance())
     {
+        return 0;
+    }
+    if (notifyLegacyRunningInstance())
+    {
+        QMessageBox::warning(
+            nullptr,
+            QStringLiteral("StellarPet 单实例提示"),
+            QStringLiteral("检测到旧版 QtDesktopPet 正在运行。\n\n请先从托盘退出旧版 QtDesktopPet，再启动 StellarPet，或重新运行安装器完成覆盖升级。"));
         return 0;
     }
 
     const LegacyMigrationResult legacyMigration = LegacyDataMigrator::migrateFromQtDesktopPetIfNeeded();
     StartupManager::migrateLegacyStartupEntryIfNeeded();
+
+    if (AppPaths::isPortableMode())
+    {
+        QString writeError;
+        if (!AppPaths::ensureWritableDirectory(AppPaths::dataDir(), &writeError))
+        {
+            QMessageBox::warning(
+                nullptr,
+                QStringLiteral("StellarPet 便携模式提示"),
+                QStringLiteral("当前便携版所在目录没有写入权限（例如受系统保护的 Program Files 目录）。\n"
+                               "本次运行的设置、密钥与聊天记录将无法保存。\n\n"
+                               "建议将整个 StellarPet 文件夹移动到普通目录（如 D:\\Tools\\StellarPet）后再运行。\n\n"
+                               "详细信息：%1")
+                    .arg(writeError));
+        }
+    }
 
     const QIcon appIcon(ResourcePaths::appIconPath());
     if (!appIcon.isNull())

@@ -5,10 +5,9 @@
 #include "../config/AppConfig.h"
 #include "../ai/LLMTypes.h"
 #include "../ai/LongTermMemoryTypes.h"
+#include "../character/CharacterPackageRepository.h"
 #include "../character/CharacterPersonaStore.h"
-#include "../reminder/ReminderTypes.h"
 #include "../web/WebConfig.h"
-#include "../weather/WeatherConfig.h"
 
 #include <QDialog>
 #include <QMap>
@@ -20,6 +19,7 @@
 class QCheckBox;
 class QCloseEvent;
 class QComboBox;
+class QCompleter;
 class QDoubleSpinBox;
 class QKeySequenceEdit;
 class QLabel;
@@ -29,9 +29,10 @@ class QPlainTextEdit;
 class QProcess;
 class QPushButton;
 class QSpinBox;
+class QStringListModel;
+class AIModelListFetcher;
 class LLMProvider;
 class WebChatManager;
-class WeatherManager;
 
 class SettingsDialog : public QDialog
 {
@@ -47,16 +48,11 @@ public:
     explicit SettingsDialog(
         const AIConfigStore &configStore,
         const AppConfig &appConfig,
-        const WeatherConfig &weatherConfig,
         const WebConfig &webConfig,
         const QVector<ChatMessage> &conversationHistory,
-        const QVector<ReminderItem> &reminders,
         const QVector<LongTermMemoryItem> &longTermMemories,
         std::function<bool()> aiTestBlocked,
         std::function<void()> clearConversationHistoryCallback,
-        std::function<bool(const QString &, QString *)> cancelReminderCallback,
-        std::function<bool(const QString &, const QString &, const QDateTime &, const ReminderRecurrence &, ReminderItem *, QString *)> updateReminderCallback,
-        std::function<bool(QString *)> clearFinishedRemindersCallback,
         std::function<void(const QString &, double)> playReminderSoundCallback,
         LongTermMemoryCallbacks longTermMemoryCallbacks,
         std::function<void(const QString &)> characterPersonaChangedCallback = {},
@@ -65,9 +61,9 @@ public:
 
     AIConfigStore aiConfigStore() const;
     AppConfig appConfig() const;
-    WeatherConfig weatherConfig() const;
     WebConfig webConfig() const;
     void setRuntimeShortcutStatusSummary(const QString &summary);
+    void setCurrentPageIndex(int index);
 
 protected:
     void accept() override;
@@ -77,6 +73,7 @@ protected:
 private:
     struct ProviderSnapshot
     {
+        QString displayName;
         QString protocol;
         QString baseUrl;
         QString apiKey;
@@ -86,12 +83,19 @@ private:
         int temperatureHundredths = 0;
         int maxTokens = 0;
         bool allowPlainApiKey = false;
+        QStringList favoriteModels;
     };
 
     ProviderSnapshot providerSnapshotFromConfig(const QString &provider, const AIConfig &config) const;
     QMap<QString, ProviderSnapshot> currentProviderSnapshots() const;
     void captureInitialSettingsSnapshot();
     bool hasUnsavedChanges() const;
+    QString providerDisplayLabel(const QString &provider) const;
+    void rebuildProviderComboBoxes(const QString &selectedProviderId);
+    void updateCustomProviderActionButtons(const QString &provider);
+    void addCustomProvider();
+    void renameCurrentCustomProvider();
+    void deleteCurrentCustomProvider();
     void cacheCurrentProvider();
     void loadProviderConfig(const QString &provider);
     void switchProvider(const QString &provider);
@@ -106,6 +110,10 @@ private:
     QString decryptedApiKey(const AIConfig &config) const;
     void testConnection();
     void setTestStatus(const QString &message, const QString &state);
+    void refreshModelSuggestionsAndFavoritesUi(bool rebuildComboItems = true);
+    QString currentFormModelText() const;
+    void toggleCurrentModelFavorite();
+    void openModelPickerDialog();
     void clearConversationHistory();
     void reloadConversationHistoryList();
     QVector<ChatMessage> filteredConversationHistory() const;
@@ -118,7 +126,11 @@ private:
     void removeSelectedLongTermMemory();
     void clearAllLongTermMemories();
     void reloadCharacterList(const QString &selectedCharacterId = {});
+    void importCharacterArchive();
     void importCharacterFolder();
+    bool importValidatedCharacterDirectory(
+        const QString &resolvedSourceDir,
+        const CharacterPackageValidationResult &validation);
     void deleteSelectedCharacter();
     void exportSelectedCharacter();
     void openUserCharacterDirectory();
@@ -129,18 +141,12 @@ private:
     void resetSelectedCharacterPersona();
     bool handleCharacterSelectionChanged();
     bool confirmLeaveUnsavedCharacterPersonaDraft(const QString &actionDescription);
-    void reloadReminderList();
     void reloadReminderSoundList(const QString &selectedSoundId = {});
     QString selectedReminderSoundId() const;
     void updateReminderSoundButtons();
-    void updateReminderActionButtons();
-    void cancelSelectedReminder();
-    void editSelectedReminder();
-    void clearFinishedReminders();
     void importReminderSound();
     void deleteSelectedReminderSound();
     void testSelectedReminderSound();
-    void testWeatherDefaultCity();
     void refreshWebCapabilityStatus();
     void syncWebModeControlsForProvider(const QString &provider);
     void cacheCurrentProviderWebMode();
@@ -148,17 +154,26 @@ private:
     void refreshAgentHookStatuses();
     void handleInstallOrFixAgentHook(AgentHookTarget target);
     void handleUninstallAgentHook(AgentHookTarget target);
+    void cleanupAllExternalMountsAndStartup();
     void openAgentTemplatesDirectory();
     void testAgentBridgeConnection();
     void setAgentHookActionStatus(const QString &message, const QString &state = QString());
     void updateShortcutAndVisionUiState();
 
     QComboBox *m_providerComboBox = nullptr;
+    QPushButton *m_addCustomProviderButton = nullptr;
+    QPushButton *m_renameCustomProviderButton = nullptr;
+    QPushButton *m_deleteCustomProviderButton = nullptr;
     QLabel *m_protocolRowLabel = nullptr;
     QComboBox *m_protocolComboBox = nullptr;
     QLineEdit *m_baseUrlEdit = nullptr;
     QLineEdit *m_apiKeyEdit = nullptr;
-    QLineEdit *m_modelEdit = nullptr;
+    QComboBox *m_modelComboBox = nullptr;
+    QCompleter *m_modelCompleter = nullptr;
+    QStringListModel *m_modelCompleterModel = nullptr;
+    QPushButton *m_toggleFavoriteModelButton = nullptr;
+    QPushButton *m_fetchModelsButton = nullptr;
+    QLabel *m_favoriteModelsHintLabel = nullptr;
     QLineEdit *m_pathEdit = nullptr;
     QSpinBox *m_timeoutSpinBox = nullptr;
     QDoubleSpinBox *m_temperatureSpinBox = nullptr;
@@ -201,11 +216,6 @@ private:
     QPushButton *m_removeMemoryButton = nullptr;
     QPushButton *m_clearMemoriesButton = nullptr;
     QLabel *m_memoryStatusLabel = nullptr;
-    QComboBox *m_weatherProviderComboBox = nullptr;
-    QLineEdit *m_weatherDefaultCityEdit = nullptr;
-    QCheckBox *m_weatherAutoLocateCheckBox = nullptr;
-    QPushButton *m_testWeatherDefaultCityButton = nullptr;
-    QLabel *m_weatherStatusLabel = nullptr;
     QLabel *m_webCapabilityStatusLabel = nullptr;
     QCheckBox *m_webEnabledCheckBox = nullptr;
     QCheckBox *m_webRememberToggleCheckBox = nullptr;
@@ -217,6 +227,7 @@ private:
     QPushButton *m_testWebButton = nullptr;
     QLabel *m_webStatusLabel = nullptr;
     QComboBox *m_characterComboBox = nullptr;
+    QPushButton *m_importCharacterZipButton = nullptr;
     QPushButton *m_importCharacterButton = nullptr;
     QPushButton *m_deleteCharacterButton = nullptr;
     QPushButton *m_exportCharacterButton = nullptr;
@@ -245,6 +256,9 @@ private:
     QKeySequenceEdit *m_captureScreenShortcutEdit = nullptr;
     QPushButton *m_clearCaptureShortcutButton = nullptr;
     QPushButton *m_resetCaptureShortcutButton = nullptr;
+    QKeySequenceEdit *m_toggleVisibilityShortcutEdit = nullptr;
+    QPushButton *m_clearToggleVisibilityShortcutButton = nullptr;
+    QPushButton *m_resetToggleVisibilityShortcutButton = nullptr;
     QLabel *m_shortcutStatusHintLabel = nullptr;
     QComboBox *m_visionProviderModeComboBox = nullptr;
     QLineEdit *m_visionModelOverrideEdit = nullptr;
@@ -266,14 +280,10 @@ private:
     QPushButton *m_openDshTemplatesButton = nullptr;
     QPushButton *m_refreshAgentHookButton = nullptr;
     QPushButton *m_testAgentBridgeButton = nullptr;
+    QPushButton *m_cleanupExternalMountsButton = nullptr;
     QLabel *m_agentHookActionStatusLabel = nullptr;
+    QListWidget *m_navigationList = nullptr;
     QProcess *m_agentBridgeTestProcess = nullptr;
-    QComboBox *m_reminderStatusFilterComboBox = nullptr;
-    QListWidget *m_reminderListWidget = nullptr;
-    QPushButton *m_cancelReminderButton = nullptr;
-    QPushButton *m_editReminderButton = nullptr;
-    QPushButton *m_clearFinishedRemindersButton = nullptr;
-    QLabel *m_reminderStatusLabel = nullptr;
     QCheckBox *m_reminderSoundEnabledCheckBox = nullptr;
     QSpinBox *m_reminderSoundVolumeSpinBox = nullptr;
     QComboBox *m_reminderSoundComboBox = nullptr;
@@ -284,27 +294,21 @@ private:
     AIConfigStore m_configStore;
     AIConfigStore m_acceptedConfigStore;
     AppConfig m_appConfig;
-    WeatherConfig m_weatherConfig;
     WebConfig m_webConfig;
     QVector<ChatMessage> m_conversationHistory;
-    QVector<ReminderItem> m_reminders;
     QVector<LongTermMemoryItem> m_longTermMemories;
     QString m_currentProvider;
     std::function<bool()> m_aiTestBlocked;
     std::function<void()> m_clearConversationHistory;
-    std::function<bool(const QString &, QString *)> m_cancelReminder;
-    std::function<bool(const QString &, const QString &, const QDateTime &, const ReminderRecurrence &, ReminderItem *, QString *)> m_updateReminder;
-    std::function<bool(QString *)> m_clearFinishedReminders;
     std::function<void(const QString &, double)> m_playReminderSound;
     LongTermMemoryCallbacks m_longTermMemoryCallbacks;
     std::function<void(const QString &)> m_characterPersonaChanged;
     std::unique_ptr<LLMProvider> m_testProvider;
+    std::unique_ptr<AIModelListFetcher> m_modelFetcher;
     std::unique_ptr<WebChatManager> m_webTestManager;
-    std::unique_ptr<WeatherManager> m_weatherTestManager;
     QString m_initialActiveProvider;
     QMap<QString, ProviderSnapshot> m_initialProviderSnapshots;
     AppConfig m_initialAppConfig;
-    WeatherConfig m_initialWeatherConfig;
     WebConfig m_initialWebConfig;
     QString m_loadedPersonaCharacterId;
     QString m_savedCharacterPersona;

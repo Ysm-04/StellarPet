@@ -1,12 +1,13 @@
 #include "LegacyDataMigrator.h"
 
+#include "../util/AppPaths.h"
+
 #include <QCoreApplication>
 #include <QDateTime>
 #include <QDir>
 #include <QFile>
 #include <QFileInfo>
 #include <QSaveFile>
-#include <QStandardPaths>
 #include <QStringList>
 
 namespace
@@ -165,8 +166,6 @@ LegacyMigrationResult migrateDirectoryPair(
         QStringLiteral("app_config.json"),
         QStringLiteral("ai_config.json"),
         QStringLiteral("web_config.json"),
-        QStringLiteral("weather_config.json"),
-        QStringLiteral("reminders.json"),
         QStringLiteral("conversation_history.json"),
         QStringLiteral("long_term_memory.json"),
         QStringLiteral("character_personas.json"),
@@ -230,13 +229,14 @@ LegacyMigrationResult migrateDirectoryPair(
 
 LegacyMigrationResult migrateFromQtDesktopPetIfNeeded()
 {
-    if (QCoreApplication::organizationName().contains(QStringLiteral("QA"), Qt::CaseInsensitive))
+    if (AppPaths::isPortableMode()
+        || QCoreApplication::organizationName().contains(QStringLiteral("QA"), Qt::CaseInsensitive))
     {
         return {};
     }
 
-    const QString newConfigDir = QStandardPaths::writableLocation(QStandardPaths::AppConfigLocation);
-    const QString newDataDir = QStandardPaths::writableLocation(QStandardPaths::AppDataLocation);
+    const QString newConfigDir = AppPaths::configDir();
+    const QString newDataDir = AppPaths::dataDir();
     const QString legacyConfigDir = deriveLegacyAppPath(newConfigDir);
     const QString legacyDataDir = deriveLegacyAppPath(newDataDir);
     if (legacyConfigDir.isEmpty())

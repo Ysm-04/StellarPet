@@ -66,14 +66,23 @@ private:
 QUrl buildOpenAIResponsesUrl(const AIConfig &config);
 QUrl buildOpenAIChatUrl(const AIConfig &config);
 QUrl buildGeminiGroundingUrl(const AIConfig &config, bool stream = false);
+QUrl buildAnthropicWebSearchUrl(const AIConfig &config);
 
 QJsonObject buildOpenAIResponsesPayload(const ChatRequest &request, const AIConfig &config, bool stream = false);
-QJsonObject buildOpenAIChatSearchPayload(const ChatRequest &request, const AIConfig &config, bool stream = false);
+QJsonObject buildOpenAIChatSearchPayload(
+    const ChatRequest &request,
+    const AIConfig &config,
+    bool stream = false,
+    bool includeWebSearchOptions = true);
 QJsonObject buildDeepSeekWebToolsPayload(const ChatRequest &request, const AIConfig &config, bool stream = false);
 QJsonObject buildGeminiGroundingPayload(const ChatRequest &request, const AIConfig &config);
+QJsonObject buildAnthropicWebSearchPayload(const ChatRequest &request, const AIConfig &config, bool stream = false);
+
+bool hasExplicitOfflineDisclaimer(const QString &text);
 
 WebChatResponse parseOpenAIResponsesBody(const QByteArray &body, int httpStatus, QString *jsonParseError = nullptr);
 WebChatResponse parseOpenAIChatSearchBody(const QByteArray &body, int httpStatus, QString *jsonParseError = nullptr);
 WebChatResponse parseDeepSeekWebToolsBody(const QByteArray &body, int httpStatus, QString *jsonParseError = nullptr);
 WebChatResponse parseGeminiGroundingBody(const QByteArray &body, int httpStatus, QString *jsonParseError = nullptr);
+WebChatResponse parseAnthropicWebSearchBody(const QByteArray &body, int httpStatus, QString *jsonParseError = nullptr);
 }

@@ -79,7 +79,7 @@ private:
     ArchiveHistoryLoader m_archiveHistoryLoader;
     LongTermMemoryLoader m_longTermMemoryLoader;
     QString m_characterPersona;
-    QString m_currentCharacterId = QStringLiteral("shiroko");
+    QString m_currentCharacterId = QStringLiteral("claude");
     QString m_currentProvider;
     QString m_currentModel;
     int m_maxRequestContextMessages = 12;

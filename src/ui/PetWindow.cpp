@@ -11,14 +11,12 @@
 #include "../ai/LongTermMemoryExtractor.h"
 #include "../ai/LongTermMemoryStore.h"
 #include "../ai/MultimodalMessageCodec.h"
-#include "../assistant/CommandDispatcher.h"
 #include "../character/CharacterPackageLoader.h"
 #include "../character/CharacterPackageRepository.h"
 #include "../character/CharacterPersonaStore.h"
+#include "../character/CharacterZipArchive.h"
 #include "../config/ConfigManager.h"
 #include "../notification/NotificationDispatcher.h"
-#include "../reminder/ReminderCommandHandler.h"
-#include "../reminder/ReminderManager.h"
 #include "../reminder/ReminderSoundPlayer.h"
 #include "../reminder/ReminderSoundRepository.h"
 #include "../system/DesktopShortcutController.h"
@@ -30,9 +28,6 @@
 #include "../web/WebCapabilityDetector.h"
 #include "../web/WebChatManager.h"
 #include "../web/WebStore.h"
-#include "../weather/WeatherManager.h"
-#include "../weather/WeatherParser.h"
-#include "../weather/WeatherStore.h"
 #include "AgentStatusBar.h"
 #include "ChatBubble.h"
 #include "ChatHistoryPanel.h"
@@ -40,14 +35,17 @@
 #include "PetView.h"
 #include "SettingsDialog.h"
 
+#include <QAbstractButton>
 #include <QAction>
 #include <QApplication>
 #include <QClipboard>
 #include <QContextMenuEvent>
 #include <QCursor>
 #include <QDialog>
+#include <QDir>
 #include <QDragEnterEvent>
 #include <QDropEvent>
+#include <QFileInfo>
 #include <QFont>
 #include <QFrame>
 #include <QGuiApplication>
@@ -89,7 +87,7 @@ constexpr int ChatFinishedReturnDelayMs = 1500;
 constexpr int StandardPrewarmIntervalMs = 800;
 constexpr int LowPowerPrewarmIntervalMs = 1500;
 constexpr qint64 BytesPerMegabyte = 1024 * 1024;
-constexpr int ReminderVisibleAlphaThreshold = 24;
+constexpr int VisibleAlphaThreshold = 24;
 
 QRect visiblePixmapRect(const QPixmap &pixmap)
 {
@@ -115,7 +113,7 @@ QRect visiblePixmapRect(const QPixmap &pixmap)
         const QRgb *line = reinterpret_cast<const QRgb *>(image.constScanLine(y));
         for (int x = 0; x < image.width(); ++x)
         {
-            if (qAlpha(line[x]) < ReminderVisibleAlphaThreshold)
+            if (qAlpha(line[x]) < VisibleAlphaThreshold)
             {
                 continue;
             }
@@ -183,13 +181,12 @@ AppConfig normalizedAppConfig(AppConfig config)
         : QStringLiteral("attention");
     config.toggleChatShortcut = DesktopShortcutController::normalizeShortcutText(config.toggleChatShortcut);
     config.captureScreenShortcut = DesktopShortcutController::normalizeShortcutText(config.captureScreenShortcut);
-    const QString visionMode = config.visionProviderMode.trimmed().toLower();
-    config.visionProviderMode = (visionMode == QStringLiteral("openai")
-        || visionMode == QStringLiteral("google")
-        || visionMode == QStringLiteral("deepseek")
-        || visionMode == QStringLiteral("custom"))
-        ? visionMode
-        : QStringLiteral("follow");
+    config.toggleVisibilityShortcut = DesktopShortcutController::normalizeShortcutText(config.toggleVisibilityShortcut);
+    const QString visionMode = normalizeAIProviderId(config.visionProviderMode);
+    config.visionProviderMode = (config.visionProviderMode.trimmed().compare(QStringLiteral("follow"), Qt::CaseInsensitive) == 0
+        || !isValidAIProviderId(visionMode))
+        ? QStringLiteral("follow")
+        : visionMode;
     config.visionModelOverride = config.visionModelOverride.trimmed();
     return config;
 }
@@ -324,6 +321,30 @@ QString stripTrailingModelSourcesSection(QString text)
     return text.trimmed();
 }
 
+bool isKnownOfficialWebHostUrl(const QString &baseUrl)
+{
+    const QUrl url(baseUrl.trimmed());
+    const QString host = url.host().trimmed().toLower();
+    if (host.isEmpty())
+    {
+        return false;
+    }
+
+    return host == QStringLiteral("api.openai.com")
+        || host == QStringLiteral("api.anthropic.com")
+        || host == QStringLiteral("generativelanguage.googleapis.com")
+        || host == QStringLiteral("api.deepseek.com")
+        || host == QStringLiteral("dashscope.aliyuncs.com")
+        || host == QStringLiteral("dashscope-intl.aliyuncs.com")
+        || host == QStringLiteral("dashscope-us.aliyuncs.com")
+        || host.endsWith(QStringLiteral(".maas.aliyuncs.com"));
+}
+
+struct QuickProviderTarget
+{
+    QString providerId;
+    QString model;
+};
 }
 
 PetWindow::PetWindow(QWidget *parent)
@@ -344,11 +365,9 @@ PetWindow::PetWindow(QWidget *parent, const AppConfig &initialConfig)
     , m_longTermMemoryStore(std::make_unique<LongTermMemoryStore>(ConfigManager().longTermMemoryPath()))
     , m_longTermMemoryExtractor(std::make_unique<LongTermMemoryExtractor>())
     , m_notificationDispatcher(std::make_unique<NotificationDispatcher>())
-    , m_reminderManager(std::make_unique<ReminderManager>())
     , m_reminderSoundPlayer(std::make_unique<ReminderSoundPlayer>())
     , m_screenCaptureController(std::make_unique<ScreenCaptureController>())
     , m_webChatManager(std::make_unique<WebChatManager>())
-    , m_weatherManager(std::make_unique<WeatherManager>())
     , m_petView(new PetView(this))
     , m_appConfig(initialConfig)
     , m_dragging(false)
@@ -475,13 +494,13 @@ PetWindow::PetWindow(QWidget *parent, const AppConfig &initialConfig)
                 window->startRegionScreenCapture();
             }
         });
+        m_shortcutController->setActionCallback(DesktopShortcutAction::TogglePetVisibility, [window]() {
+            if (!window.isNull())
+            {
+                window->togglePetVisibilityFromShortcut();
+            }
+        });
     }
-    m_reminderManager->setTriggeredCallback([window](const ReminderItem &item) {
-        if (!window.isNull())
-        {
-            window->handleTriggeredReminder(item);
-        }
-    });
     m_agentStatusServer->setEventCallback([window](const AgentStatusEvent &event) {
         if (!window.isNull())
         {
@@ -746,7 +765,6 @@ void PetWindow::resumeAnimation()
 
 void PetWindow::showBubbleMessage(const QString &message, bool renderMarkdown)
 {
-    hideReminderActions();
     m_chatBubble->showMessage(
         message,
         bubbleAnchorPosition(),
@@ -758,7 +776,6 @@ void PetWindow::showBubbleMessage(const QString &message, bool renderMarkdown)
 
 void PetWindow::showPendingRequestBubble(const QString &message)
 {
-    hideReminderActions();
     // The request callback replaces this message on completion, failure or cancellation.
     m_chatBubble->showMessage(
         message,
@@ -769,17 +786,10 @@ void PetWindow::showPendingRequestBubble(const QString &message)
         ChatBubble::BubblePriority::UserChat);
 }
 
-void PetWindow::openSettingsDialog()
+void PetWindow::openSettingsDialog(int initialPageIndex)
 {
     ConfigManager configManager;
-    WeatherStore weatherStore;
     WebStore webStore;
-    QString weatherConfigError;
-    const WeatherConfig weatherConfig = weatherStore.load(&weatherConfigError);
-    if (!weatherConfigError.isEmpty())
-    {
-        Logger::warning(QStringLiteral("Weather config load warning: ") + weatherConfigError);
-    }
     QString webConfigError;
     const WebConfig webConfig = webStore.load(&webConfigError);
     if (!webConfigError.isEmpty())
@@ -835,61 +845,14 @@ void PetWindow::openSettingsDialog()
     SettingsDialog dialog(
         configManager.loadAIConfigStore(),
         currentAppConfig(),
-        weatherConfig,
         webConfig,
         m_conversationManager ? m_conversationManager->fullHistory() : QVector<ChatMessage>(),
-        m_reminderManager ? m_reminderManager->allReminders() : QVector<ReminderItem>(),
         m_longTermMemoryStore ? m_longTermMemoryStore->load() : QVector<LongTermMemoryItem>(),
         [this]() {
             return isManualStateSwitchLocked();
         },
         [this]() {
             clearConversation();
-        },
-        [this](const QString &reminderId, QString *errorMessage) {
-            return m_reminderManager && m_reminderManager->cancelReminder(reminderId, errorMessage);
-        },
-        [this](const QString &reminderId, const QString &title, const QDateTime &remindAt, const ReminderRecurrence &recurrence, ReminderItem *updatedItem, QString *errorMessage) {
-            if (!m_reminderManager)
-            {
-                if (errorMessage != nullptr)
-                {
-                    *errorMessage = QStringLiteral("提醒功能初始化失败。");
-                }
-                return false;
-            }
-
-            if (!m_reminderManager->updateReminder(reminderId, title, remindAt, recurrence, errorMessage))
-            {
-                return false;
-            }
-
-            if (updatedItem != nullptr)
-            {
-                const QVector<ReminderItem> reminders = m_reminderManager->allReminders();
-                bool found = false;
-                for (const ReminderItem &item : reminders)
-                {
-                    if (item.id == reminderId)
-                    {
-                        *updatedItem = item;
-                        found = true;
-                        break;
-                    }
-                }
-                if (!found)
-                {
-                    if (errorMessage != nullptr)
-                    {
-                        *errorMessage = QStringLiteral("提醒已更新，但没有找到更新后的记录。");
-                    }
-                    return false;
-                }
-            }
-            return true;
-        },
-        [this](QString *errorMessage) {
-            return m_reminderManager && m_reminderManager->pruneFinishedReminders(20, errorMessage);
         },
         [this](const QString &soundId, double volume) {
             if (m_reminderSoundPlayer)
@@ -926,9 +889,18 @@ void PetWindow::openSettingsDialog()
         this);
     dialog.setRuntimeShortcutStatusSummary(
         m_shortcutController ? m_shortcutController->statusSummary() : QString());
+    if (m_shortcutController)
+    {
+        m_shortcutController->unregisterAll();
+    }
+    if (initialPageIndex >= 0)
+    {
+        dialog.setCurrentPageIndex(initialPageIndex);
+    }
     centerDialogOnScreen(&dialog, this);
     if (dialog.exec() != QDialog::Accepted)
     {
+        configureGlobalShortcuts();
         refreshInstalledAgentSources();
         const qint64 nowMs = m_interactionClock.elapsed();
         syncExternalAgentPresentation(m_agentSessionRegistry.arbitrate(nowMs), nullptr, false);
@@ -941,27 +913,25 @@ void PetWindow::openSettingsDialog()
     }
 
     AppConfig acceptedAppConfig = dialog.appConfig();
-    QString startupError;
-    if (!StartupManager::setLaunchAtStartupEnabled(acceptedAppConfig.launchAtStartup, &startupError))
+    const bool currentStartupEnabled = StartupManager::isLaunchAtStartupEnabled();
+    if (acceptedAppConfig.launchAtStartup != currentStartupEnabled)
     {
-        Logger::warning(QStringLiteral("Failed to update startup setting: ") + startupError);
-        acceptedAppConfig.launchAtStartup = StartupManager::isLaunchAtStartupEnabled();
-        QMessageBox::warning(
-            this,
-            QStringLiteral("开机自启动"),
-            startupError.isEmpty() ? QStringLiteral("开机自启动设置保存失败。") : startupError);
+        QString startupError;
+        if (!StartupManager::setLaunchAtStartupEnabled(acceptedAppConfig.launchAtStartup, &startupError))
+        {
+            Logger::warning(QStringLiteral("Failed to update startup setting: ") + startupError);
+            acceptedAppConfig.launchAtStartup = StartupManager::isLaunchAtStartupEnabled();
+            QMessageBox::warning(
+                this,
+                QStringLiteral("开机自启动"),
+                startupError.isEmpty() ? QStringLiteral("开机自启动设置保存失败。") : startupError);
+        }
     }
 
     applyAppConfig(acceptedAppConfig);
     if (!configManager.saveAppConfig(currentAppConfig()))
     {
         Logger::warning(QStringLiteral("Failed to save app config from settings dialog."));
-    }
-
-    QString saveWeatherConfigError;
-    if (!weatherStore.save(dialog.weatherConfig(), &saveWeatherConfigError))
-    {
-        Logger::warning(QStringLiteral("Failed to save weather config from settings dialog: ") + saveWeatherConfigError);
     }
 
     QString saveWebConfigError;
@@ -995,10 +965,6 @@ void PetWindow::activateFromExternalInstance()
 
     raise();
     activateWindow();
-    if (m_reminderManager)
-    {
-        m_reminderManager->checkDueRemindersNow();
-    }
     updateBubblePosition();
 }
 
@@ -1036,6 +1002,116 @@ void PetWindow::contextMenuEvent(QContextMenuEvent *event)
     QAction *showConversationAction = menu.addAction(QStringLiteral("显示对话"));
     QAction *cancelAIAction = menu.addAction(QStringLiteral("取消当前请求"));
     cancelAIAction->setEnabled(aiRequestRunning);
+
+    menu.addSeparator();
+
+    const bool stateSwitchLocked = isManualStateSwitchLocked();
+    const QString currentCharId = m_characterPackage.id.trimmed().isEmpty()
+        ? m_appConfig.characterId.trimmed()
+        : m_characterPackage.id.trimmed();
+    QMenu *characterMenu = menu.addMenu(QStringLiteral("切换角色"));
+    QMap<QAction *, QString> characterActionIds;
+    const QVector<CharacterPackageInfo> packages = CharacterPackageRepository::availablePackages();
+    QMap<QString, int> displayNameCounts;
+    for (const CharacterPackageInfo &package : packages)
+    {
+        const QString label = package.displayName.trimmed().isEmpty() ? package.id : package.displayName.trimmed();
+        displayNameCounts[label] += 1;
+    }
+    for (const CharacterPackageInfo &package : packages)
+    {
+        QString label = package.displayName.trimmed().isEmpty() ? package.id : package.displayName.trimmed();
+        if (displayNameCounts.value(label) > 1 && label != package.id)
+        {
+            label += QStringLiteral(" (") + package.id + QStringLiteral(")");
+        }
+        QAction *charAction = characterMenu->addAction(label);
+        charAction->setCheckable(true);
+        charAction->setChecked(package.id == currentCharId);
+        charAction->setEnabled(!stateSwitchLocked);
+        characterActionIds.insert(charAction, package.id);
+    }
+    if (characterActionIds.isEmpty())
+    {
+        QAction *emptyCharAction = characterMenu->addAction(QStringLiteral("暂无可用角色"));
+        emptyCharAction->setEnabled(false);
+    }
+    characterMenu->addSeparator();
+    QAction *manageCharactersAction = characterMenu->addAction(QStringLiteral("导入与管理角色..."));
+
+    QMenu *providerMenu = menu.addMenu(QStringLiteral("切换 AI 服务商"));
+    QMap<QAction *, QuickProviderTarget> providerActionTargets;
+    const AIConfigStore aiStore = ConfigManager().loadAIConfigStore();
+    QString activeProvider = normalizeAIProviderId(aiStore.activeProvider);
+    if (!isValidAIProviderId(activeProvider)
+        || (isCustomAIProviderId(activeProvider) && !aiStore.providers.contains(activeProvider)))
+    {
+        activeProvider = orderedCustomAIProviderIds(aiStore).first();
+    }
+    QStringList orderedProviders = builtInAIProviderIds();
+    orderedProviders.append(orderedCustomAIProviderIds(aiStore));
+    const auto isProviderReady = [](const AIConfig &cfg) {
+        return !cfg.baseUrl.trimmed().isEmpty()
+            && !cfg.model.trimmed().isEmpty()
+            && (!cfg.apiKey.trimmed().isEmpty() || !cfg.apiKeyEncrypted.trimmed().isEmpty());
+    };
+    for (const QString &providerId : orderedProviders)
+    {
+        const AIConfig cfg = aiStore.providers.value(providerId, defaultAIConfigForProvider(providerId));
+        const QString displayName = aiProviderDisplayName(providerId, cfg.displayName);
+        if (!isProviderReady(cfg))
+        {
+            if (providerId == activeProvider)
+            {
+                QAction *unconfiguredActive = providerMenu->addAction(
+                    QStringLiteral("%1（未配置完整）").arg(displayName));
+                unconfiguredActive->setCheckable(true);
+                unconfiguredActive->setChecked(true);
+                unconfiguredActive->setEnabled(false);
+            }
+            continue;
+        }
+
+        const QString activeModel = cfg.model.trimmed();
+        QStringList rawModels;
+        rawModels.append(activeModel);
+        rawModels.append(cfg.favoriteModels);
+        const QStringList quickModels = sanitizeAIModelList(rawModels, MaxFavoriteAIModels + 1);
+
+        if (quickModels.size() <= 1)
+        {
+            QAction *providerAction = providerMenu->addAction(
+                QStringLiteral("%1 · %2").arg(displayName, activeModel));
+            providerAction->setCheckable(true);
+            providerAction->setChecked(providerId == activeProvider);
+            providerAction->setEnabled(!aiRequestRunning && !captureBusy);
+            providerActionTargets.insert(providerAction, {providerId, QString()});
+            continue;
+        }
+
+        const QString subTitle = (providerId == activeProvider)
+            ? QStringLiteral("● %1 · %2").arg(displayName, activeModel)
+            : QStringLiteral("%1 · %2").arg(displayName, activeModel);
+        QMenu *providerSubMenu = providerMenu->addMenu(subTitle);
+        for (const QString &modelName : quickModels)
+        {
+            QAction *modelAction = providerSubMenu->addAction(modelName);
+            modelAction->setCheckable(true);
+            modelAction->setChecked(providerId == activeProvider && modelName == activeModel);
+            modelAction->setEnabled(!aiRequestRunning && !captureBusy);
+            providerActionTargets.insert(modelAction, {providerId, modelName});
+        }
+    }
+    if (providerActionTargets.isEmpty() && providerMenu->actions().isEmpty())
+    {
+        QAction *noProviderAction = providerMenu->addAction(QStringLiteral("暂无已配置服务商"));
+        noProviderAction->setEnabled(false);
+    }
+    providerMenu->addSeparator();
+    QAction *configureProvidersAction = providerMenu->addAction(QStringLiteral("配置 AI 服务商..."));
+
+    menu.addSeparator();
+
     QAction *settingsAction = nullptr;
     if (m_settingsFallbackInContextMenuEnabled)
     {
@@ -1045,6 +1121,14 @@ void PetWindow::contextMenuEvent(QContextMenuEvent *event)
     addStateTestActions(&menu);
 
     menu.addSeparator();
+    const DesktopShortcutSlotStatus hideShortcutStatus = m_shortcutController
+        ? m_shortcutController->slotStatus(DesktopShortcutAction::TogglePetVisibility)
+        : DesktopShortcutSlotStatus{};
+    const QString hideActionLabel = (!hideShortcutStatus.shortcutText.isEmpty() && hideShortcutStatus.registered)
+        ? QStringLiteral("隐藏桌宠 (%1)").arg(hideShortcutStatus.shortcutText)
+        : QStringLiteral("隐藏桌宠");
+    QAction *hidePetAction = menu.addAction(hideActionLabel);
+    hidePetAction->setEnabled(!m_settingsFallbackInContextMenuEnabled || hideShortcutStatus.registered);
     QAction *exitAction = menu.addAction(QStringLiteral("退出"));
 
     QAction *selectedAction = menu.exec(event->globalPos());
@@ -1072,9 +1156,31 @@ void PetWindow::contextMenuEvent(QContextMenuEvent *event)
     {
         cancelActiveAIRequest();
     }
+    else if (characterActionIds.contains(selectedAction))
+    {
+        switchActiveCharacterQuickly(characterActionIds.value(selectedAction));
+    }
+    else if (selectedAction == manageCharactersAction)
+    {
+        openSettingsDialog(5);
+    }
+    else if (providerActionTargets.contains(selectedAction))
+    {
+        const QuickProviderTarget target = providerActionTargets.value(selectedAction);
+        switchActiveAIProviderQuickly(target.providerId, target.model);
+    }
+    else if (selectedAction == configureProvidersAction)
+    {
+        openSettingsDialog(0);
+    }
     else if (settingsAction != nullptr && selectedAction == settingsAction)
     {
         openSettingsDialog();
+    }
+    else if (selectedAction == hidePetAction)
+    {
+        pauseAnimation();
+        hide();
     }
     else if (selectedAction == exitAction)
     {
@@ -1114,7 +1220,8 @@ void PetWindow::configureGlobalShortcuts()
     m_shortcutController->applyShortcuts(
         m_appConfig.enableGlobalShortcuts,
         m_appConfig.toggleChatShortcut,
-        m_appConfig.captureScreenShortcut);
+        m_appConfig.captureScreenShortcut,
+        m_appConfig.toggleVisibilityShortcut);
 }
 
 void PetWindow::toggleChatInputFromShortcut()
@@ -1139,6 +1246,30 @@ void PetWindow::toggleChatInputFromShortcut()
 
     activateFromExternalInstance();
     startChat();
+}
+
+void PetWindow::togglePetVisibilityFromShortcut()
+{
+    if (isScreenCaptureBusy() || QApplication::activeModalWidget() != nullptr)
+    {
+        return;
+    }
+
+    if (isVisible())
+    {
+        pauseAnimation();
+        hide();
+        return;
+    }
+
+    show();
+    if (isMinimized())
+    {
+        setWindowState(windowState() & ~Qt::WindowMinimized);
+    }
+    raise();
+    resumeAnimation();
+    updateBubblePosition();
 }
 
 bool PetWindow::isScreenCaptureBusy() const
@@ -1176,7 +1307,6 @@ void PetWindow::startRegionScreenCapture()
         m_agentStatusBar.get(),
         m_chatInputDialog.get(),
         m_chatHistoryPanel.get(),
-        m_reminderActionPanel.get(),
     };
 
     QPointer<PetWindow> window(this);
@@ -1275,7 +1405,6 @@ void PetWindow::startFullScreenCapture()
         m_agentStatusBar.get(),
         m_chatInputDialog.get(),
         m_chatHistoryPanel.get(),
-        m_reminderActionPanel.get(),
     };
 
     QPointer<PetWindow> window(this);
@@ -1349,7 +1478,12 @@ AIConfig PetWindow::resolveEffectiveAIConfig(bool hasImages) const
 {
     ConfigManager configManager;
     const AIConfigStore store = configManager.loadAIConfigStore();
-    const QString activeProvider = store.activeProvider.trimmed().toLower();
+    QString activeProvider = normalizeAIProviderId(store.activeProvider);
+    if (!isValidAIProviderId(activeProvider)
+        || (isCustomAIProviderId(activeProvider) && !store.providers.contains(activeProvider)))
+    {
+        activeProvider = orderedCustomAIProviderIds(store).first();
+    }
     AIConfig config = store.providers.value(activeProvider, defaultAIConfigForProvider(activeProvider));
 
     if (!hasImages)
@@ -1357,10 +1491,16 @@ AIConfig PetWindow::resolveEffectiveAIConfig(bool hasImages) const
         return config;
     }
 
-    const QString visionMode = m_appConfig.visionProviderMode.trimmed().toLower();
-    if (!visionMode.isEmpty() && visionMode != QStringLiteral("follow"))
+    const QString rawVisionMode = m_appConfig.visionProviderMode.trimmed();
+    const QString visionMode = normalizeAIProviderId(rawVisionMode);
+    if (!rawVisionMode.isEmpty()
+        && rawVisionMode.compare(QStringLiteral("follow"), Qt::CaseInsensitive) != 0
+        && isValidAIProviderId(visionMode))
     {
-        config = store.providers.value(visionMode, defaultAIConfigForProvider(visionMode));
+        if (!isCustomAIProviderId(visionMode) || store.providers.contains(visionMode))
+        {
+            config = store.providers.value(visionMode, defaultAIConfigForProvider(visionMode));
+        }
     }
 
     const QString modelOverride = m_appConfig.visionModelOverride.trimmed();
@@ -1398,40 +1538,25 @@ bool PetWindow::submitChatMessage(
 
     if (!validImages.isEmpty())
     {
-        saveWebTogglePreference(webEnabled);
+        if (!m_chatInputDialog || m_chatInputDialog->isWebToggleAvailable())
+        {
+            saveWebTogglePreference(webEnabled);
+        }
         return webEnabled
             ? submitWebChatMessage(normalizedMessage, validImages)
             : submitAiChatMessage(normalizedMessage, validImages);
     }
 
-    CommandDispatcher dispatcher;
-    const CommandDispatchResult result = dispatcher.dispatch(normalizedMessage);
-    if (result.action == CommandDispatchAction::Reminder)
-    {
-        return handleReminderChatMessage(result.message);
-    }
-
-    if (result.action == CommandDispatchAction::Weather)
-    {
-        if (webEnabled)
-        {
-            const WeatherQuery parsedQuery = WeatherParser().parse(result.message);
-            if (!parsedQuery.unsupportedReason.isEmpty())
-            {
-                saveWebTogglePreference(webEnabled);
-                return submitWebChatMessage(result.message);
-            }
-        }
-        return handleWeatherChatMessage(result.message);
-    }
-
-    if (handleLongTermMemoryChatMessage(result.message))
+    if (handleLongTermMemoryChatMessage(normalizedMessage))
     {
         return true;
     }
 
-    saveWebTogglePreference(webEnabled);
-    return webEnabled ? submitWebChatMessage(result.message) : submitAiChatMessage(result.message);
+    if (!m_chatInputDialog || m_chatInputDialog->isWebToggleAvailable())
+    {
+        saveWebTogglePreference(webEnabled);
+    }
+    return webEnabled ? submitWebChatMessage(normalizedMessage) : submitAiChatMessage(normalizedMessage);
 }
 
 bool PetWindow::handleLongTermMemoryChatMessage(const QString &message)
@@ -1579,7 +1704,6 @@ bool PetWindow::handleLongTermMemoryChatMessage(const QString &message)
 
         stopAnimationPrewarm();
         playState(QStringLiteral("think"), false);
-        hideReminderActions();
         m_explicitMemoryExtractionActive = true;
         showPendingRequestBubble(QStringLiteral("正在结合最近对话提炼长期记忆..."));
 
@@ -1710,84 +1834,6 @@ void PetWindow::triggerLongTermMemoryExtractionIfNeeded(const QString &userMessa
         recentContext);
 }
 
-bool PetWindow::handleReminderChatMessage(const QString &message)
-{
-    if (!m_reminderManager)
-    {
-        playState(QStringLiteral("error"), false);
-        showBubbleMessage(QStringLiteral("提醒功能初始化失败。"));
-        return false;
-    }
-
-    const ReminderCommandResult result = ReminderCommandHandler::handle(
-        message,
-        *m_reminderManager);
-    playState(result.success ? QStringLiteral("talk") : QStringLiteral("error"), false);
-    showBubbleMessage(result.message);
-    return result.success;
-}
-
-
-bool PetWindow::handleWeatherChatMessage(const QString &message)
-{
-    if (!m_weatherManager)
-    {
-        playState(QStringLiteral("error"), false);
-        showBubbleMessage(QStringLiteral("天气功能初始化失败。"));
-        return false;
-    }
-
-    if (hasActiveAIRequest() || m_streamingChatActive)
-    {
-        playState(QStringLiteral("talk"), false);
-        showPendingRequestBubble(QStringLiteral("当前请求正在进行，请稍后再查天气。"));
-        return false;
-    }
-
-    if (m_weatherManager->isBusy())
-    {
-        playState(QStringLiteral("talk"), false);
-        showPendingRequestBubble(QStringLiteral("天气查询正在进行，请稍后。"));
-        return false;
-    }
-
-    WeatherStore weatherStore;
-    QString weatherConfigError;
-    const WeatherConfig weatherConfig = weatherStore.load(&weatherConfigError);
-    if (!weatherConfigError.isEmpty())
-    {
-        Logger::warning(QStringLiteral("Weather config load warning: ") + weatherConfigError);
-    }
-
-    stopAnimationPrewarm();
-    playState(QStringLiteral("think"), false);
-    hideReminderActions();
-    showPendingRequestBubble(QStringLiteral("正在查询天气..."));
-
-    QPointer<PetWindow> window(this);
-    m_weatherManager->queryWeather(message, weatherConfig, [window](const WeatherQueryResult &result) {
-        if (window.isNull())
-        {
-            return;
-        }
-
-        if (result.success)
-        {
-            window->playState(QStringLiteral("talk"), false);
-            window->showBubbleMessage(result.message);
-            window->m_behaviorReturnTimer.start(ChatFinishedReturnDelayMs);
-            return;
-        }
-
-        window->playState(QStringLiteral("error"), false);
-        window->showBubbleMessage(result.errorMessage.isEmpty() ? QStringLiteral("天气查询失败。") : result.errorMessage);
-        window->m_behaviorReturnTimer.start(ChatFinishedReturnDelayMs);
-    });
-    return true;
-}
-
-
-
 bool PetWindow::submitWebChatMessage(const QString &message, const QVector<ChatAttachment> &attachments)
 {
     if (!m_webChatManager)
@@ -1904,6 +1950,26 @@ bool PetWindow::submitWebChatMessage(const QString &message, const QVector<ChatA
         return false;
     }
 
+    const QString activeWebRuntimeHint = QStringLiteral(
+        "[当前请求运行态：用户本轮已在输入框开启「联网」开关，客户端已向当前服务商发起联网请求。"
+        "若上下文中已注入检索结果或可调用服务端联网工具，请直接结合检索结果作答（忽略历史轮次中“未开启联网”的旧提示）；"
+        "若当前服务商节点仍未返回任何实时检索信息，请如实说明“当前服务商或模型节点未返回联网检索结果，可在设置 → 联网中测试或切换联网协议”，不要再让用户去打开输入框的「联网」开关。]");
+    if (request.messages.first().role == QStringLiteral("system"))
+    {
+        if (!request.messages.first().content.trimmed().isEmpty())
+        {
+            request.messages[0].content += QStringLiteral("\n\n") + activeWebRuntimeHint;
+        }
+        else
+        {
+            request.messages[0].content = activeWebRuntimeHint;
+        }
+    }
+    else
+    {
+        request.messages.prepend(ChatMessage{QStringLiteral("system"), activeWebRuntimeHint});
+    }
+
     stopAnimationPrewarm();
     m_streamingAssistantText.clear();
     m_streamBubbleUpdateTimer.stop();
@@ -1911,7 +1977,6 @@ bool PetWindow::submitWebChatMessage(const QString &message, const QVector<ChatA
     m_streamingTalkStarted = false;
     m_behaviorReturnTimer.stop();
     playState(QStringLiteral("think"), false);
-    hideReminderActions();
     showPendingRequestBubble(hasCurrentImages ? QStringLiteral("正在识屏并联网思考...") : QStringLiteral("正在联网思考..."));
 
     QPointer<PetWindow> window(this);
@@ -1971,7 +2036,9 @@ bool PetWindow::submitWebChatMessage(const QString &message, const QVector<ChatA
                 || window->m_frameAnimator.currentStateName() == QStringLiteral("think")
                 || window->m_frameAnimator.currentStateName() == QStringLiteral("talk");
             window->finishStreamingChat();
-            const QString displayText = window->formatWebChatResponseForDisplay(response);
+            const QString displayText = window->formatWebChatResponseForDisplay(
+                response,
+                isKnownOfficialWebHostUrl(runtimeConfig.baseUrl));
             const QString historyText = window->formatWebChatResponseForHistory(response);
             if (window->m_conversationManager)
             {
@@ -1999,7 +2066,7 @@ bool PetWindow::hasActiveWebRequest() const
     return m_webChatManager && m_webChatManager->isBusy();
 }
 
-QString PetWindow::formatWebChatResponseForDisplay(const WebChatResponse &response) const
+QString PetWindow::formatWebChatResponseForDisplay(const WebChatResponse &response, bool isOfficialWebHost) const
 {
     QString message = stripWebStatusNoticeFooter(response.content);
     if (message.isEmpty())
@@ -2014,6 +2081,12 @@ QString PetWindow::formatWebChatResponseForDisplay(const WebChatResponse &respon
         return message;
     }
 
+    if (response.inferredFromContent)
+    {
+        // 中转正文合并模式下链接已直接保留在正文中，避免在末尾重复列出
+        return message;
+    }
+
     if (!response.citations.isEmpty())
     {
         message = stripTrailingModelSourcesSection(message);
@@ -2021,7 +2094,10 @@ QString PetWindow::formatWebChatResponseForDisplay(const WebChatResponse &respon
     }
     else if (!response.usedWeb)
     {
-        message += QStringLiteral("\n\n（模型未使用联网来源）");
+        if (isOfficialWebHost)
+        {
+            message += QStringLiteral("\n\n（模型未使用联网来源）");
+        }
     }
     else
     {
@@ -2041,7 +2117,7 @@ QString PetWindow::formatWebChatResponseForHistory(const WebChatResponse &respon
 
     WebStore webStore;
     const WebConfig webConfig = webStore.load();
-    if (webConfig.showCitations && !response.citations.isEmpty())
+    if (webConfig.showCitations && !response.inferredFromContent && !response.citations.isEmpty())
     {
         message = stripTrailingModelSourcesSection(message);
         message += QStringLiteral("\n\n**来源：**\n") + webCitationListText(response.citations);
@@ -2068,10 +2144,13 @@ void PetWindow::refreshChatInputWebToggle()
     ConfigManager configManager;
     const AIConfig aiConfig = configManager.loadAIConfig();
     const WebCapability capability = WebCapabilityDetector::detect(aiConfig, webConfig);
-    const bool available = webConfig.enabled;
+    const bool available = webConfig.enabled && capability.supported;
     m_chatInputDialog->setWebToggleAvailable(available, capability.userMessage);
-    const bool checked = webConfig.rememberLastToggle ? webConfig.lastToggleOn : webConfig.defaultToggleOn;
-    m_chatInputDialog->setWebEnabled(available && checked);
+    if (available)
+    {
+        const bool checked = webConfig.rememberLastToggle ? webConfig.lastToggleOn : webConfig.defaultToggleOn;
+        m_chatInputDialog->setWebEnabled(checked);
+    }
 }
 
 void PetWindow::saveWebTogglePreference(bool webEnabled)
@@ -2097,248 +2176,12 @@ void PetWindow::saveWebTogglePreference(bool webEnabled)
     }
 }
 
-void PetWindow::handleTriggeredReminder(const ReminderItem &item)
-{
-    playReminderSound();
-
-    if (shouldNotifyOnlyForReminder())
-    {
-        showReminderNotification(item);
-        return;
-    }
-
-    enqueueVisibleTriggeredReminder(item);
-}
-
 void PetWindow::playReminderSound()
 {
     if (m_appConfig.reminderSoundEnabled && m_reminderSoundPlayer)
     {
         m_reminderSoundPlayer->play(m_appConfig.reminderSoundId, m_appConfig.reminderSoundVolume);
     }
-}
-
-void PetWindow::showReminderNotification(const ReminderItem &item)
-{
-    if (m_notificationDispatcher)
-    {
-        const bool shown = m_notificationDispatcher->showReminder(QStringLiteral("定时提醒"), QStringLiteral("到时间啦：%1").arg(item.title));
-        if (!shown)
-        {
-            Logger::warning(QStringLiteral("Reminder notification backend unavailable: id=%1").arg(item.id));
-        }
-        return;
-    }
-
-    Logger::warning(QStringLiteral("Reminder notification dispatcher is unavailable: id=%1").arg(item.id));
-}
-
-bool PetWindow::shouldNotifyOnlyForReminder() const
-{
-    return !isVisible() || hasActiveAIRequest() || m_streamingChatActive;
-}
-
-void PetWindow::enqueueVisibleTriggeredReminder(const ReminderItem &item)
-{
-    m_pendingVisibleTriggeredReminders.append(item);
-    showNextTriggeredReminder();
-}
-
-void PetWindow::showNextTriggeredReminder()
-{
-    if (m_hasActiveTriggeredReminder || m_dragging || m_pendingVisibleTriggeredReminders.isEmpty())
-    {
-        return;
-    }
-
-    const ReminderItem item = m_pendingVisibleTriggeredReminders.takeFirst();
-    showTriggeredReminder(item);
-}
-
-void PetWindow::finishActiveTriggeredReminder(bool hideBubble)
-{
-    hideReminderActions();
-    m_hasActiveTriggeredReminder = false;
-    if (hideBubble && m_chatBubble)
-    {
-        m_chatBubble->hideBubble();
-    }
-
-    showNextTriggeredReminder();
-}
-
-void PetWindow::showTriggeredReminder(const ReminderItem &item)
-{
-    const QString reminderState = m_clips.contains(QStringLiteral("happy"))
-        ? QStringLiteral("happy")
-        : QStringLiteral("talk");
-    playState(reminderState, false);
-    hideReminderActions();
-    m_chatBubble->showMessage(
-        QStringLiteral("到时间啦：%1").arg(item.title),
-        bubbleAnchorPosition(),
-        0,
-        false,
-        false,
-        ChatBubble::BubblePriority::Reminder);
-    showReminderActions(item);
-}
-
-void PetWindow::ensureReminderActionPanel()
-{
-    if (m_reminderActionPanel)
-    {
-        return;
-    }
-
-    auto *panel = new QFrame();
-    panel->setObjectName(QStringLiteral("ReminderActionPanel"));
-    panel->setWindowFlags(Qt::Tool | Qt::FramelessWindowHint | Qt::WindowStaysOnTopHint);
-    panel->setAttribute(Qt::WA_TranslucentBackground);
-    panel->setAttribute(Qt::WA_ShowWithoutActivating);
-    panel->setStyleSheet(QStringLiteral(
-        "QFrame#ReminderActionPanel {"
-        "background: #ffffff;"
-        "border: 1px solid #c7cdd4;"
-        "border-radius: 8px;"
-        "}"
-        "QPushButton {"
-        "background: #f1f4f7;"
-        "border: 1px solid #aeb6bf;"
-        "border-radius: 6px;"
-        "padding: 7px 12px;"
-        "color: #202124;"
-        "}"
-        "QPushButton:hover {"
-        "background: #e4e9ee;"
-        "}"
-        "QPushButton:pressed {"
-        "background: #d5dce3;"
-        "}"));
-
-    auto *layout = new QVBoxLayout(panel);
-    layout->setContentsMargins(8, 8, 8, 8);
-    layout->setSpacing(8);
-
-    auto *dismissButton = new QPushButton(QStringLiteral("知道了"), panel);
-    auto *snoozeButton = new QPushButton(QStringLiteral("5分钟后再提醒"), panel);
-    layout->addWidget(dismissButton);
-    layout->addWidget(snoozeButton);
-
-    connect(dismissButton, &QPushButton::clicked, this, [this]() {
-        finishActiveTriggeredReminder(true);
-    });
-
-    connect(snoozeButton, &QPushButton::clicked, this, [this]() {
-        if (!m_hasActiveTriggeredReminder)
-        {
-            finishActiveTriggeredReminder(true);
-            return;
-        }
-
-        const ReminderItem item = m_activeTriggeredReminder;
-        hideReminderActions();
-        snoozeTriggeredReminder(item);
-    });
-
-    m_reminderActionPanel.reset(panel);
-}
-
-void PetWindow::showReminderActions(const ReminderItem &item)
-{
-    m_activeTriggeredReminder = item;
-    m_hasActiveTriggeredReminder = true;
-    ensureReminderActionPanel();
-    if (!m_reminderActionPanel)
-    {
-        return;
-    }
-
-    m_reminderActionPanel->adjustSize();
-    updateReminderActionPosition();
-    m_reminderActionPanel->show();
-    m_reminderActionPanel->raise();
-}
-
-void PetWindow::hideReminderActions()
-{
-    m_hasActiveTriggeredReminder = false;
-    if (m_reminderActionPanel)
-    {
-        m_reminderActionPanel->hide();
-    }
-}
-
-void PetWindow::updateReminderActionPosition()
-{
-    if (!m_reminderActionPanel)
-    {
-        return;
-    }
-
-    m_reminderActionPanel->adjustSize();
-    const QSize panelSize = m_reminderActionPanel->sizeHint();
-    const QRect petGeometry = visiblePetGeometry();
-    const int petReferenceSide = qMin(petGeometry.width(), petGeometry.height());
-    const int panelSideSpacing = qBound(4, qRound(static_cast<double>(petReferenceSide) * 0.015), 10);
-
-    QPoint position(
-        petGeometry.right() + 1 + panelSideSpacing,
-        petGeometry.center().y() - panelSize.height() / 2);
-
-    if (QScreen *screen = screenForPopup(this))
-    {
-        const QRect availableGeometry = screen->availableGeometry();
-        const int maxX = qMax(availableGeometry.left(), availableGeometry.right() - panelSize.width() + 1);
-        const int maxY = qMax(availableGeometry.top(), availableGeometry.bottom() - panelSize.height() + 1);
-        if (position.x() > maxX)
-        {
-            position.setX(petGeometry.left() - panelSize.width() - panelSideSpacing);
-        }
-
-        position.setX(qBound(
-            availableGeometry.left(),
-            position.x(),
-            maxX));
-        position.setY(qBound(
-            availableGeometry.top(),
-            position.y(),
-            maxY));
-    }
-
-    m_reminderActionPanel->move(position);
-}
-
-void PetWindow::snoozeTriggeredReminder(const ReminderItem &item)
-{
-    m_hasActiveTriggeredReminder = false;
-    if (!m_reminderManager)
-    {
-        playState(QStringLiteral("error"), false);
-        showBubbleMessage(QStringLiteral("提醒功能初始化失败。"));
-        QTimer::singleShot(1200, this, [this]() {
-            showNextTriggeredReminder();
-        });
-        return;
-    }
-
-    ReminderItem snoozedItem;
-    QString errorMessage;
-    if (!m_reminderManager->snoozeReminder(item, 5, &snoozedItem, &errorMessage))
-    {
-        playState(QStringLiteral("error"), false);
-        showBubbleMessage(errorMessage.isEmpty() ? QStringLiteral("创建稍后提醒失败。") : errorMessage);
-        QTimer::singleShot(1200, this, [this]() {
-            showNextTriggeredReminder();
-        });
-        return;
-    }
-
-    playState(QStringLiteral("talk"), false);
-    showBubbleMessage(QStringLiteral("已延后提醒：%1，时间：%2").arg(snoozedItem.title, reminderDisplayTime(snoozedItem.remindAt)));
-    QTimer::singleShot(1200, this, [this]() {
-        showNextTriggeredReminder();
-    });
 }
 
 bool PetWindow::submitAiChatMessage(const QString &message, const QVector<ChatAttachment> &attachments)
@@ -2416,7 +2259,6 @@ bool PetWindow::submitAiChatMessage(const QString &message, const QVector<ChatAt
     m_streamingTalkStarted = false;
     m_behaviorReturnTimer.stop();
     playState(QStringLiteral("think"), false);
-    hideReminderActions();
     showPendingRequestBubble(hasCurrentImages ? QStringLiteral("正在识屏思考...") : QStringLiteral("正在思考..."));
 
     const QString memoryUserText = MultimodalMessageCodec::decorateHistoryUserContent(chatMessage, validImages);
@@ -2569,7 +2411,7 @@ QString PetWindow::pendingLocalAnimationState() const
     {
         return m_streamingTalkStarted ? QStringLiteral("talk") : QStringLiteral("think");
     }
-    if (hasActiveAIRequest() || (m_weatherManager && m_weatherManager->isBusy()))
+    if (hasActiveAIRequest())
     {
         return QStringLiteral("think");
     }
@@ -2731,7 +2573,6 @@ void PetWindow::flushStreamingBubble(bool finalUpdate)
         return;
     }
 
-    hideReminderActions();
     m_chatBubble->showMessage(
         m_streamingAssistantText,
         bubbleAnchorPosition(),
@@ -2879,7 +2720,6 @@ void PetWindow::hideEvent(QHideEvent *event)
     {
         m_chatBubble->hideBubble();
     }
-    hideReminderActions();
     if (m_agentStatusBar)
     {
         m_agentStatusBar->hideAll();
@@ -2906,11 +2746,6 @@ void PetWindow::showEvent(QShowEvent *event)
 {
     QWidget::showEvent(event);
     m_petView->effects().setPresented(true);
-    if (m_reminderManager)
-    {
-        m_reminderManager->start();
-        m_reminderManager->checkDueRemindersNow();
-    }
     scheduleAnimationPrewarm();
     scheduleStartupGreetingIfNeeded();
     if (m_appConfig.enableProactiveCare)
@@ -2948,6 +2783,12 @@ void PetWindow::dropEvent(QDropEvent *event)
     const QMimeData *mimeData = event != nullptr ? event->mimeData() : nullptr;
     if (mimeData == nullptr)
     {
+        return;
+    }
+
+    if (tryHandleCharacterPackageDrop(mimeData))
+    {
+        event->acceptProposedAction();
         return;
     }
 
@@ -3106,7 +2947,6 @@ void PetWindow::mouseReleaseEvent(QMouseEvent *event)
                 playResolvedState(m_stateMachine.requestState(QStringLiteral("think"), StateRequestSource::Automatic), false);
             }
             scheduleAnimationPrewarm();
-            showNextTriggeredReminder();
             if (shouldGiveDragFeedback)
             {
                 triggerDragDropInteraction();
@@ -3132,6 +2972,286 @@ void PetWindow::mouseReleaseEvent(QMouseEvent *event)
 void PetWindow::loadInitialImage()
 {
     loadCharacterPackage(m_appConfig.characterId, true);
+}
+
+bool PetWindow::switchActiveCharacterQuickly(const QString &characterId)
+{
+    const QString trimmedId = characterId.trimmed();
+    if (trimmedId.isEmpty() || isManualStateSwitchLocked() || !CharacterPackageRepository::hasPackage(trimmedId))
+    {
+        return false;
+    }
+
+    const QString currentCharId = m_characterPackage.id.trimmed().isEmpty()
+        ? m_appConfig.characterId.trimmed()
+        : m_characterPackage.id.trimmed();
+    if (trimmedId == currentCharId)
+    {
+        return true;
+    }
+
+    AppConfig nextConfig = currentAppConfig();
+    nextConfig.characterId = trimmedId;
+    applyAppConfig(nextConfig);
+    if (!ConfigManager().saveAppConfig(currentAppConfig()))
+    {
+        Logger::warning(QStringLiteral("Failed to persist quick character switch: ") + trimmedId);
+    }
+
+    const QString displayName = m_characterPackage.displayName.trimmed().isEmpty()
+        ? trimmedId
+        : m_characterPackage.displayName.trimmed();
+    showMicroInteractionMessage(QStringLiteral("已切换角色：%1").arg(displayName), 2500);
+    return true;
+}
+
+bool PetWindow::switchActiveAIProviderQuickly(const QString &providerId, const QString &modelOverride)
+{
+    if (hasActiveAIRequest() || isScreenCaptureBusy())
+    {
+        return false;
+    }
+
+    const QString normalized = normalizeAIProviderId(providerId);
+    if (!isValidAIProviderId(normalized))
+    {
+        return false;
+    }
+
+    ConfigManager configManager;
+    AIConfigStore store = configManager.loadAIConfigStore();
+    if (isCustomAIProviderId(normalized) && !store.providers.contains(normalized))
+    {
+        return false;
+    }
+
+    AIConfig targetConfig = store.providers.value(normalized, defaultAIConfigForProvider(normalized));
+    const QString trimmedOverride = modelOverride.trimmed();
+    if (!trimmedOverride.isEmpty())
+    {
+        if (trimmedOverride.size() > 200)
+        {
+            return false;
+        }
+        targetConfig.model = trimmedOverride;
+    }
+
+    const bool hasKey = !targetConfig.apiKey.trimmed().isEmpty() || !targetConfig.apiKeyEncrypted.trimmed().isEmpty();
+    if (targetConfig.baseUrl.trimmed().isEmpty() || targetConfig.model.trimmed().isEmpty() || !hasKey)
+    {
+        return false;
+    }
+
+    store.activeProvider = normalized;
+    store.providers.insert(normalized, targetConfig);
+    if (!configManager.saveAIConfigStore(store))
+    {
+        Logger::warning(QStringLiteral("Failed to save quick AI provider switch: ") + normalized);
+        showBubbleMessage(QStringLiteral("保存默认 AI 服务商失败。"));
+        return false;
+    }
+
+    refreshChatInputWebToggle();
+    const QString label = aiProviderDisplayName(normalized, targetConfig.displayName);
+    showMicroInteractionMessage(
+        QStringLiteral("已切换 AI 服务商：%1（%2）").arg(label, targetConfig.model.trimmed()),
+        2500);
+    return true;
+}
+
+bool PetWindow::tryHandleCharacterPackageDrop(const QMimeData *mimeData)
+{
+    if (mimeData == nullptr || mimeData->hasImage() || !mimeData->hasUrls())
+    {
+        return false;
+    }
+
+    const QList<QUrl> urls = mimeData->urls();
+    if (urls.size() != 1 || !urls.first().isLocalFile())
+    {
+        return false;
+    }
+
+    const QString localPath = QDir::cleanPath(urls.first().toLocalFile());
+    const QFileInfo info(localPath);
+    if (info.isFile() && info.suffix().compare(QStringLiteral("zip"), Qt::CaseInsensitive) == 0)
+    {
+        if (hasActiveAIRequest() || isScreenCaptureBusy() || isManualStateSwitchLocked())
+        {
+            showPendingRequestBubble(QStringLiteral("当前有请求或动作正在进行，请稍后再拖入角色包。"));
+            return true;
+        }
+
+        QString probeError;
+        const bool hasManifest = CharacterZipArchive::containsCharacterManifest(localPath, &probeError);
+        if (!probeError.isEmpty())
+        {
+            showBubbleMessage(QStringLiteral("无法读取压缩包：") + probeError);
+            return true;
+        }
+        if (!hasManifest)
+        {
+            showBubbleMessage(QStringLiteral("暂不支持拖入普通压缩包提问；如需导入角色包，请确认压缩包内包含 character.json。"));
+            return true;
+        }
+
+        PreparedCharacterArchive prepared =
+            CharacterPackageRepository::preparePackageArchive(localPath);
+        if (!prepared.validation.valid)
+        {
+            showBubbleMessage(QStringLiteral("角色包验证未通过：")
+                + (prepared.validation.errorMessage.isEmpty()
+                    ? QStringLiteral("文件格式无效。")
+                    : prepared.validation.errorMessage));
+            return true;
+        }
+
+        promptAndImportCharacterDirectory(prepared.resolvedPackagePath, prepared.validation);
+        return true;
+    }
+
+    if (info.isDir())
+    {
+        QString resolvedDir;
+        if (!CharacterPackageRepository::resolvePackageDirectory(localPath, &resolvedDir))
+        {
+            return false;
+        }
+
+        if (hasActiveAIRequest() || isScreenCaptureBusy() || isManualStateSwitchLocked())
+        {
+            showPendingRequestBubble(QStringLiteral("当前有请求或动作正在进行，请稍后再拖入角色包。"));
+            return true;
+        }
+
+        const CharacterPackageValidationResult validation =
+            CharacterPackageRepository::validatePackageDirectoryWithDetails(resolvedDir);
+        if (!validation.valid)
+        {
+            showBubbleMessage(QStringLiteral("角色包验证未通过：")
+                + (validation.errorMessage.isEmpty()
+                    ? QStringLiteral("文件夹格式无效。")
+                    : validation.errorMessage));
+            return true;
+        }
+
+        promptAndImportCharacterDirectory(resolvedDir, validation);
+        return true;
+    }
+
+    return false;
+}
+
+void PetWindow::promptAndImportCharacterDirectory(
+    const QString &resolvedSourceDir,
+    const CharacterPackageValidationResult &validation)
+{
+    if (!validation.valid)
+    {
+        return;
+    }
+
+    const QString characterId = validation.characterId;
+    const QString displayName = validation.displayName.trimmed().isEmpty()
+        ? characterId
+        : validation.displayName.trimmed();
+
+    if (CharacterPackageRepository::hasBuiltInPackage(characterId))
+    {
+        QMessageBox::warning(
+            this,
+            QStringLiteral("角色导入失败"),
+            QStringLiteral("角色 id \"%1\" 与内置角色重复，不能覆盖内置角色。\n请修改角色包 id 后再导入。").arg(characterId));
+        return;
+    }
+
+    bool overwrite = false;
+    const bool sourceIsExistingUserPackage =
+        QDir::cleanPath(resolvedSourceDir) == QDir::cleanPath(CharacterPackageRepository::userPackagePath(characterId));
+    if (CharacterPackageRepository::hasUserPackage(characterId) && !sourceIsExistingUserPackage)
+    {
+        const QMessageBox::StandardButton overwriteResult = QMessageBox::question(
+            this,
+            QStringLiteral("覆盖已有角色"),
+            QStringLiteral("已存在同名用户角色：%1\n是否覆盖？").arg(characterId),
+            QMessageBox::Yes | QMessageBox::Cancel,
+            QMessageBox::Cancel);
+        if (overwriteResult != QMessageBox::Yes)
+        {
+            return;
+        }
+        overwrite = true;
+    }
+
+    if (!validation.warningMessage.isEmpty())
+    {
+        const QMessageBox::StandardButton warningResult = QMessageBox::warning(
+            this,
+            QStringLiteral("角色导入提示"),
+            validation.warningMessage + QStringLiteral("\n\n仍然继续导入吗？"),
+            QMessageBox::Yes | QMessageBox::Cancel,
+            QMessageBox::Cancel);
+        if (warningResult != QMessageBox::Yes)
+        {
+            return;
+        }
+    }
+
+    QMessageBox box(
+        QMessageBox::Question,
+        QStringLiteral("导入角色包"),
+        QStringLiteral("检测到角色包「%1」（ID：%2）。\n\n是否导入到本地用户角色库？").arg(displayName, characterId),
+        QMessageBox::NoButton,
+        this);
+    QPushButton *importAndSwitchButton = box.addButton(QStringLiteral("导入并切换"), QMessageBox::AcceptRole);
+    QPushButton *importOnlyButton = box.addButton(QStringLiteral("仅导入"), QMessageBox::ActionRole);
+    QPushButton *cancelButton = box.addButton(QStringLiteral("取消"), QMessageBox::RejectRole);
+    box.setDefaultButton(importAndSwitchButton);
+    box.setEscapeButton(cancelButton);
+    box.exec();
+
+    QAbstractButton *clicked = box.clickedButton();
+    if (clicked != importAndSwitchButton && clicked != importOnlyButton)
+    {
+        return;
+    }
+
+    QString importError;
+    QString importedCharacterId;
+    if (!CharacterPackageRepository::importPackageDirectory(resolvedSourceDir, overwrite, &importedCharacterId, &importError))
+    {
+        QMessageBox::warning(
+            this,
+            QStringLiteral("角色导入失败"),
+            importError.isEmpty() ? QStringLiteral("导入角色包失败。") : importError);
+        return;
+    }
+
+    const QString currentCharId = m_characterPackage.id.trimmed().isEmpty()
+        ? m_appConfig.characterId.trimmed()
+        : m_characterPackage.id.trimmed();
+    if (clicked == importAndSwitchButton)
+    {
+        if (importedCharacterId == currentCharId)
+        {
+            m_frameAnimator.stop();
+            loadCharacterPackage(importedCharacterId, false);
+            ConfigManager().saveAppConfig(currentAppConfig());
+            showMicroInteractionMessage(QStringLiteral("已重新载入角色：%1").arg(displayName), 2500);
+        }
+        else
+        {
+            switchActiveCharacterQuickly(importedCharacterId);
+        }
+        return;
+    }
+
+    if (importedCharacterId == currentCharId)
+    {
+        m_frameAnimator.stop();
+        loadCharacterPackage(importedCharacterId, false);
+    }
+    showMicroInteractionMessage(QStringLiteral("已导入角色：%1").arg(displayName), 2500);
 }
 
 bool PetWindow::loadCharacterPackage(const QString &characterId, bool centerWindow)
@@ -3255,7 +3375,6 @@ void PetWindow::addStateTestActions(QMenu *menu)
 void PetWindow::updateBubblePosition()
 {
     m_chatBubble->updateAnchorPosition(bubbleAnchorPosition());
-    updateReminderActionPosition();
     updateAgentStatusBarPosition();
 }
 
@@ -3889,7 +4008,7 @@ void PetWindow::returnToIdleFromBehavior()
 
 bool PetWindow::isMicroInteractionBusy() const
 {
-    if (!isVisible() || m_dragging || m_streamingChatActive || hasActiveAIRequest() || m_hasActiveTriggeredReminder)
+    if (!isVisible() || m_dragging || m_streamingChatActive || hasActiveAIRequest())
     {
         return true;
     }
@@ -3918,7 +4037,7 @@ bool PetWindow::isMicroInteractionBusy() const
 void PetWindow::showMicroInteractionMessage(const QString &message, int durationMs)
 {
     const QString trimmed = message.trimmed();
-    if (trimmed.isEmpty() || !m_chatBubble || m_hasActiveTriggeredReminder)
+    if (trimmed.isEmpty() || !m_chatBubble)
     {
         return;
     }
@@ -3935,12 +4054,12 @@ void PetWindow::showMicroInteractionMessage(const QString &message, int duration
 void PetWindow::showAgentFeedbackMessage(const QString &message, int durationMs)
 {
     const QString trimmed = message.trimmed();
-    if (trimmed.isEmpty() || !m_chatBubble || m_hasActiveTriggeredReminder)
+    if (trimmed.isEmpty() || !m_chatBubble)
     {
         return;
     }
 
-    if (m_chatBubble->hasVisiblePriorityAtLeast(ChatBubble::BubblePriority::Reminder))
+    if (m_chatBubble->hasVisiblePriorityAtLeast(ChatBubble::BubblePriority::UserChat))
     {
         return;
     }
@@ -3949,7 +4068,6 @@ void PetWindow::showAgentFeedbackMessage(const QString &message, int durationMs)
     {
         m_chatBubble->hideBubble();
     }
-    hideReminderActions();
     m_chatBubble->showMessage(
         trimmed,
         bubbleAnchorPosition(),
@@ -4352,7 +4470,6 @@ void PetWindow::captureRegionAndActivateAgent(const AgentSessionSnapshot &target
         m_agentStatusBar.get(),
         m_chatInputDialog.get(),
         m_chatHistoryPanel.get(),
-        m_reminderActionPanel.get(),
     };
 
     QPointer<PetWindow> window(this);
@@ -4759,7 +4876,6 @@ void PetWindow::syncExternalAgentPresentation(
         QUrlQuery query;
         query.addQueryItem(QStringLiteral("key"), transitionSession->sessionKey);
         focusUrl.setQuery(query);
-        hideReminderActions();
         m_chatBubble->showActionableMessage(
             bubbleText,
             QStringLiteral("[切回窗口 ↗]"),
@@ -4782,9 +4898,7 @@ bool PetWindow::hasBlockingLocalActivityForAgent() const
 {
     return m_dragging
         || m_streamingChatActive
-        || hasActiveAIRequest()
-        || (m_weatherManager && m_weatherManager->isBusy())
-        || m_hasActiveTriggeredReminder;
+        || hasActiveAIRequest();
 }
 
 bool PetWindow::shouldHoldExternalWorkingState() const

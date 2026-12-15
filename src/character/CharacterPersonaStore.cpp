@@ -18,6 +18,41 @@
 namespace
 {
 constexpr int PersonaStoreVersion = 1;
+const QString AppConfigFileName = QStringLiteral("app_config.json");
+const QString LegacyPersonasFileName = QStringLiteral("character_personas.json");
+
+bool isEmbeddedAppConfigPath(const QString &filePath)
+{
+    return QFileInfo(filePath).fileName().compare(AppConfigFileName, Qt::CaseInsensitive) == 0;
+}
+
+QString legacyPersonasSiblingPath(const QString &filePath)
+{
+    return QFileInfo(filePath).dir().filePath(LegacyPersonasFileName);
+}
+
+void extractOverridesFromObject(const QJsonObject &personas, QMap<QString, QString> *out)
+{
+    if (out == nullptr)
+    {
+        return;
+    }
+
+    for (auto iterator = personas.constBegin(); iterator != personas.constEnd(); ++iterator)
+    {
+        const QString key = iterator.key().trimmed();
+        if (key.isEmpty() || !iterator.value().isString())
+        {
+            continue;
+        }
+
+        const QString cleaned = CharacterPersonaStore::sanitizePersona(iterator.value().toString());
+        if (!cleaned.isEmpty())
+        {
+            out->insert(key, cleaned);
+        }
+    }
+}
 
 bool setErrorMessage(QString *errorMessage, const QString &message)
 {
@@ -195,44 +230,95 @@ QString CharacterPersonaStore::normalizeDraftText(const QString &text)
 QMap<QString, QString> CharacterPersonaStore::loadOverrides(QString *errorMessage) const
 {
     QMap<QString, QString> overrides;
+    const bool embedded = isEmbeddedAppConfigPath(m_filePath);
 
     QFile file(m_filePath);
-    if (!file.exists())
+    if (file.exists())
     {
-        return overrides;
-    }
-
-    if (!file.open(QIODevice::ReadOnly))
-    {
-        Logger::warning(QStringLiteral("Unable to read character personas file."));
-        setErrorMessage(errorMessage, QStringLiteral("无法读取角色人设覆盖文件。"));
-        return overrides;
-    }
-
-    QJsonParseError parseError;
-    const QJsonDocument document = QJsonDocument::fromJson(file.readAll(), &parseError);
-    if (parseError.error != QJsonParseError::NoError || !document.isObject())
-    {
-        file.close();
-        backupBrokenPersonaStoreFile(m_filePath);
-        Logger::warning(QStringLiteral("Character personas file is broken; it will be ignored."));
-        setErrorMessage(errorMessage, QStringLiteral("角色人设覆盖文件损坏，已备份并忽略。"));
-        return overrides;
-    }
-
-    const QJsonObject personas = document.object().value(QStringLiteral("personas")).toObject();
-    for (auto iterator = personas.constBegin(); iterator != personas.constEnd(); ++iterator)
-    {
-        const QString key = iterator.key().trimmed();
-        if (!isValidOverrideCharacterKey(key) || !iterator.value().isString())
+        if (!file.open(QIODevice::ReadOnly))
         {
-            continue;
+            Logger::warning(QStringLiteral("Unable to read character personas file."));
+            setErrorMessage(errorMessage, QStringLiteral("无法读取角色人设覆盖文件。"));
+            return overrides;
         }
 
-        const QString cleaned = sanitizePersona(iterator.value().toString());
-        if (!cleaned.isEmpty())
+        QJsonParseError parseError;
+        const QJsonDocument document = QJsonDocument::fromJson(file.readAll(), &parseError);
+        file.close();
+        if (parseError.error != QJsonParseError::NoError || !document.isObject())
         {
-            overrides.insert(key, cleaned);
+            backupBrokenPersonaStoreFile(m_filePath);
+            Logger::warning(QStringLiteral("Character personas file is broken; it will be ignored."));
+            setErrorMessage(errorMessage, QStringLiteral("角色人设覆盖文件损坏，已备份并忽略。"));
+            return overrides;
+        }
+
+        const QJsonObject root = document.object();
+        if (!embedded)
+        {
+            QMap<QString, QString> candidate;
+            extractOverridesFromObject(root.value(QStringLiteral("personas")).toObject(), &candidate);
+            for (auto it = candidate.constBegin(); it != candidate.constEnd(); ++it)
+            {
+                if (isValidOverrideCharacterKey(it.key()))
+                {
+                    overrides.insert(it.key(), it.value());
+                }
+            }
+            return overrides;
+        }
+
+        if (root.contains(QStringLiteral("characterPersonas")) && root.value(QStringLiteral("characterPersonas")).isObject())
+        {
+            QMap<QString, QString> candidate;
+            extractOverridesFromObject(root.value(QStringLiteral("characterPersonas")).toObject(), &candidate);
+            for (auto it = candidate.constBegin(); it != candidate.constEnd(); ++it)
+            {
+                if (isValidOverrideCharacterKey(it.key()))
+                {
+                    overrides.insert(it.key(), it.value());
+                }
+            }
+            return overrides;
+        }
+    }
+    else if (!embedded)
+    {
+        return overrides;
+    }
+
+    if (embedded)
+    {
+        const QString legacyPath = legacyPersonasSiblingPath(m_filePath);
+        QFile legacyFile(legacyPath);
+        if (!legacyFile.exists())
+        {
+            return overrides;
+        }
+        if (!legacyFile.open(QIODevice::ReadOnly))
+        {
+            Logger::warning(QStringLiteral("Unable to read legacy character personas file."));
+            return overrides;
+        }
+
+        QJsonParseError parseError;
+        const QJsonDocument document = QJsonDocument::fromJson(legacyFile.readAll(), &parseError);
+        legacyFile.close();
+        if (parseError.error != QJsonParseError::NoError || !document.isObject())
+        {
+            backupBrokenPersonaStoreFile(legacyPath);
+            Logger::warning(QStringLiteral("Legacy character personas file is broken; it will be ignored."));
+            return overrides;
+        }
+
+        QMap<QString, QString> candidate;
+        extractOverridesFromObject(document.object().value(QStringLiteral("personas")).toObject(), &candidate);
+        for (auto it = candidate.constBegin(); it != candidate.constEnd(); ++it)
+        {
+            if (isValidOverrideCharacterKey(it.key()))
+            {
+                overrides.insert(it.key(), it.value());
+            }
         }
     }
 
@@ -255,6 +341,37 @@ bool CharacterPersonaStore::saveOverrides(const QMap<QString, QString> &override
         {
             personasObject.insert(key, cleaned);
         }
+    }
+
+    if (isEmbeddedAppConfigPath(m_filePath))
+    {
+        QJsonObject root;
+        QFile existingFile(m_filePath);
+        if (existingFile.exists() && existingFile.open(QIODevice::ReadOnly))
+        {
+            QJsonParseError parseError;
+            const QJsonDocument existingDoc = QJsonDocument::fromJson(existingFile.readAll(), &parseError);
+            existingFile.close();
+            if (parseError.error == QJsonParseError::NoError && existingDoc.isObject())
+            {
+                root = existingDoc.object();
+            }
+        }
+
+        if (personasObject.isEmpty())
+        {
+            root.remove(QStringLiteral("characterPersonas"));
+        }
+        else
+        {
+            root.insert(QStringLiteral("characterPersonas"), personasObject);
+        }
+
+        return writeJsonObjectAtomically(
+            m_filePath,
+            root,
+            QStringLiteral("app config (character personas)"),
+            errorMessage);
     }
 
     QJsonObject root;
@@ -298,7 +415,8 @@ bool CharacterPersonaStore::removeOverride(const QString &characterId, QString *
         return setErrorMessage(errorMessage, QStringLiteral("角色 id 无效。"));
     }
 
-    if (!QFileInfo::exists(m_filePath))
+    if (!QFileInfo::exists(m_filePath)
+        && (!isEmbeddedAppConfigPath(m_filePath) || !QFileInfo::exists(legacyPersonasSiblingPath(m_filePath))))
     {
         return true;
     }

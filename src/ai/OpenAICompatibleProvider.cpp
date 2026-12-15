@@ -102,7 +102,8 @@ void OpenAICompatibleProvider::sendChatRequestInternal(
     const ChatRequest &request,
     bool stream,
     StreamCallback streamCallback,
-    ResponseCallback callback)
+    ResponseCallback callback,
+    bool isTemperatureRetry)
 {
     if (isBusy())
     {
@@ -140,11 +141,15 @@ void OpenAICompatibleProvider::sendChatRequestInternal(
         return;
     }
 
+    m_currentRequest = request;
     m_callback = std::move(callback);
     m_streamCallback = std::move(streamCallback);
     m_streaming = stream;
     m_streamDone = false;
     m_sawSseData = false;
+    m_isTemperatureRetry = isTemperatureRetry;
+    m_sentTemperature = !isTemperatureRetry
+        && MultimodalMessageCodec::modelSupportsSamplingTemperature(m_config.model);
     m_thinkFilter.reset();
     m_streamBuffer.clear();
     m_streamRawBody.clear();
@@ -156,7 +161,7 @@ void OpenAICompatibleProvider::sendChatRequestInternal(
     networkRequest.setHeader(QNetworkRequest::ContentTypeHeader, QStringLiteral("application/json"));
     networkRequest.setRawHeader("Authorization", QByteArray("Bearer ") + m_config.apiKey.toUtf8());
 
-    const QJsonDocument document(buildPayload(request, stream));
+    const QJsonDocument document(buildPayload(request, stream, isTemperatureRetry));
     const QByteArray payload = document.toJson(QJsonDocument::Compact);
     Logger::info(QStringLiteral("AI request started: %1 stream=%2 messageCount=%3 payloadBytes=%4")
         .arg(AIDiagnostics::diagnosticContext(m_config, url))
@@ -180,6 +185,37 @@ void OpenAICompatibleProvider::sendChatRequestInternal(
 
         QNetworkReply *reply = m_currentReply;
         const QByteArray body = reply->readAll();
+        if (reply->error() != QNetworkReply::NoError
+            && !m_isTemperatureRetry
+            && m_sentTemperature
+            && m_streamedContent.isEmpty())
+        {
+            const int httpStatus = reply->attribute(QNetworkRequest::HttpStatusCodeAttribute).toInt();
+            const QByteArray rawErrorBody = m_streaming
+                ? (m_streamRawBody.isEmpty() ? body : m_streamRawBody + body)
+                : body;
+            const QString bodyError = AIDiagnostics::errorMessageFromBody(rawErrorBody);
+            if (MultimodalMessageCodec::isTemperatureUnsupportedError(httpStatus, bodyError))
+            {
+                MultimodalMessageCodec::markModelTemperatureUnsupported(m_config.model);
+                Logger::info(QStringLiteral("AI request retrying without temperature: %1 httpStatus=%2")
+                    .arg(AIDiagnostics::diagnosticContext(m_config, reply->request().url()))
+                    .arg(httpStatus));
+
+                const ChatRequest retryRequest = m_currentRequest;
+                const bool retryStream = m_streaming;
+                StreamCallback retryStreamCallback = std::move(m_streamCallback);
+                ResponseCallback retryCallback = std::move(m_callback);
+                clearReply();
+                sendChatRequestInternal(
+                    retryRequest,
+                    retryStream,
+                    std::move(retryStreamCallback),
+                    std::move(retryCallback),
+                    true);
+                return;
+            }
+        }
         ChatResponse response;
         if (m_streaming)
         {
@@ -241,7 +277,10 @@ void OpenAICompatibleProvider::cancel()
     }
 }
 
-QJsonObject OpenAICompatibleProvider::buildPayload(const ChatRequest &request, bool stream) const
+QJsonObject OpenAICompatibleProvider::buildPayload(
+    const ChatRequest &request,
+    bool stream,
+    bool forceOmitTemperature) const
 {
     QJsonArray messages;
     for (const ChatMessage &message : request.messages)
@@ -261,9 +300,9 @@ QJsonObject OpenAICompatibleProvider::buildPayload(const ChatRequest &request, b
     payload.insert(QStringLiteral("model"), m_config.model);
     payload.insert(QStringLiteral("messages"), messages);
     payload.insert(QStringLiteral("stream"), stream);
-    if (MultimodalMessageCodec::modelSupportsSamplingTemperature(m_config.model))
+    if (!forceOmitTemperature && MultimodalMessageCodec::modelSupportsSamplingTemperature(m_config.model))
     {
-        payload.insert(QStringLiteral("temperature"), m_config.temperature);
+        payload.insert(QStringLiteral("temperature"), MultimodalMessageCodec::effectiveSamplingTemperature(m_config));
     }
     payload.insert(QStringLiteral("max_tokens"), m_config.maxTokens);
     return payload;

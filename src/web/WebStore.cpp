@@ -1,5 +1,6 @@
 #include "WebStore.h"
 
+#include "../util/AppPaths.h"
 #include "../util/Logger.h"
 #include "WebCapabilityDetector.h"
 
@@ -11,14 +12,14 @@
 #include <QJsonObject>
 #include <QJsonParseError>
 #include <QSaveFile>
-#include <QStandardPaths>
 #include <QtGlobal>
 
 namespace
 {
 constexpr int MinimumWebTimeoutMs = 3000;
 constexpr int MaximumWebTimeoutMs = 120000;
-const QString WebConfigFileName = QStringLiteral("web_config.json");
+const QString AppConfigFileName = QStringLiteral("app_config.json");
+const QString LegacyWebConfigFileName = QStringLiteral("web_config.json");
 
 QString normalizedProviderMode(const QString &mode)
 {
@@ -65,43 +66,10 @@ QJsonObject objectFromConfig(const WebConfig &config)
     root.insert(QStringLiteral("showCitations"), normalized.showCitations);
     return root;
 }
-}
 
-WebConfig WebStore::load(QString *errorMessage) const
+WebConfig configFromObject(const QJsonObject &root)
 {
     WebConfig config;
-
-    QFile file(storePath());
-    if (!file.exists())
-    {
-        return config;
-    }
-
-    if (!file.open(QIODevice::ReadOnly))
-    {
-        if (errorMessage != nullptr)
-        {
-            *errorMessage = QStringLiteral("无法读取联网模式配置文件。");
-        }
-        Logger::warning(QStringLiteral("Unable to read web config."));
-        return config;
-    }
-
-    QJsonParseError parseError;
-    const QJsonDocument document = QJsonDocument::fromJson(file.readAll(), &parseError);
-    file.close();
-    if (parseError.error != QJsonParseError::NoError || !document.isObject())
-    {
-        backupBrokenConfig(storePath());
-        if (errorMessage != nullptr)
-        {
-            *errorMessage = QStringLiteral("联网模式配置文件损坏，已备份并使用默认配置。");
-        }
-        Logger::warning(QStringLiteral("Web config is broken; default config will be used."));
-        return config;
-    }
-
-    const QJsonObject root = document.object();
     config.enabled = root.value(QStringLiteral("enabled")).toBool(config.enabled);
     config.rememberLastToggle = root.value(QStringLiteral("rememberLastToggle")).toBool(config.rememberLastToggle);
     config.defaultToggleOn = root.value(QStringLiteral("defaultToggleOn")).toBool(config.defaultToggleOn);
@@ -115,6 +83,80 @@ WebConfig WebStore::load(QString *errorMessage) const
     config.timeoutMs = root.value(QStringLiteral("timeoutMs")).toInt(config.timeoutMs);
     config.showCitations = root.value(QStringLiteral("showCitations")).toBool(config.showCitations);
     return normalizedConfig(config);
+}
+}
+
+WebConfig WebStore::load(QString *errorMessage) const
+{
+    WebConfig config;
+    const QString mainPath = storePath();
+    QFile mainFile(mainPath);
+    if (mainFile.exists())
+    {
+        if (!mainFile.open(QIODevice::ReadOnly))
+        {
+            if (errorMessage != nullptr)
+            {
+                *errorMessage = QStringLiteral("无法读取应用配置文件中的联网配置。");
+            }
+            Logger::warning(QStringLiteral("Unable to read app config for web settings."));
+            return config;
+        }
+
+        QJsonParseError parseError;
+        const QJsonDocument document = QJsonDocument::fromJson(mainFile.readAll(), &parseError);
+        mainFile.close();
+        if (parseError.error != QJsonParseError::NoError || !document.isObject())
+        {
+            backupBrokenConfig(mainPath);
+            if (errorMessage != nullptr)
+            {
+                *errorMessage = QStringLiteral("配置文件损坏，已备份并使用默认联网配置。");
+            }
+            Logger::warning(QStringLiteral("App config is broken while reading web settings; default config will be used."));
+            return config;
+        }
+
+        const QJsonObject root = document.object();
+        const QJsonValue webValue = root.value(QStringLiteral("web"));
+        if (webValue.isObject())
+        {
+            return configFromObject(webValue.toObject());
+        }
+    }
+
+    const QString legacyPath = QDir(configDirectoryPath()).filePath(LegacyWebConfigFileName);
+    QFile legacyFile(legacyPath);
+    if (!legacyFile.exists())
+    {
+        return config;
+    }
+
+    if (!legacyFile.open(QIODevice::ReadOnly))
+    {
+        if (errorMessage != nullptr)
+        {
+            *errorMessage = QStringLiteral("无法读取旧版联网模式配置文件。");
+        }
+        Logger::warning(QStringLiteral("Unable to read legacy web config."));
+        return config;
+    }
+
+    QJsonParseError parseError;
+    const QJsonDocument document = QJsonDocument::fromJson(legacyFile.readAll(), &parseError);
+    legacyFile.close();
+    if (parseError.error != QJsonParseError::NoError || !document.isObject())
+    {
+        backupBrokenConfig(legacyPath);
+        if (errorMessage != nullptr)
+        {
+            *errorMessage = QStringLiteral("联网模式配置文件损坏，已备份并使用默认配置。");
+        }
+        Logger::warning(QStringLiteral("Legacy web config is broken; default config will be used."));
+        return config;
+    }
+
+    return configFromObject(document.object());
 }
 
 bool WebStore::save(const WebConfig &config, QString *errorMessage) const
@@ -130,7 +172,21 @@ bool WebStore::save(const WebConfig &config, QString *errorMessage) const
         return false;
     }
 
-    const QByteArray payload = QJsonDocument(objectFromConfig(config)).toJson(QJsonDocument::Indented);
+    QJsonObject root;
+    QFile existingFile(storePath());
+    if (existingFile.exists() && existingFile.open(QIODevice::ReadOnly))
+    {
+        QJsonParseError parseError;
+        const QJsonDocument existingDoc = QJsonDocument::fromJson(existingFile.readAll(), &parseError);
+        existingFile.close();
+        if (parseError.error == QJsonParseError::NoError && existingDoc.isObject())
+        {
+            root = existingDoc.object();
+        }
+    }
+
+    root.insert(QStringLiteral("web"), objectFromConfig(config));
+    const QByteArray payload = QJsonDocument(root).toJson(QJsonDocument::Indented);
     QSaveFile file(storePath());
     if (!file.open(QIODevice::WriteOnly))
     {
@@ -169,18 +225,12 @@ bool WebStore::save(const WebConfig &config, QString *errorMessage) const
 
 QString WebStore::storePath() const
 {
-    return QDir(configDirectoryPath()).filePath(WebConfigFileName);
+    return QDir(configDirectoryPath()).filePath(AppConfigFileName);
 }
 
 QString WebStore::configDirectoryPath() const
 {
-    const QString path = QStandardPaths::writableLocation(QStandardPaths::AppConfigLocation);
-    if (!path.isEmpty())
-    {
-        return path;
-    }
-
-    return QDir::currentPath();
+    return AppPaths::configDir();
 }
 
 void WebStore::backupBrokenConfig(const QString &filePath) const
@@ -193,12 +243,16 @@ void WebStore::backupBrokenConfig(const QString &filePath) const
 
     const QFileInfo fileInfo(filePath);
     const QString timestamp = QDateTime::currentDateTime().toString(QStringLiteral("yyyyMMdd-HHmmss"));
-    QString backupPath = fileInfo.dir().filePath(QStringLiteral("web_config.broken.") + timestamp + QStringLiteral(".json"));
+    const QString baseName = fileInfo.completeBaseName().isEmpty()
+        ? QStringLiteral("web_config")
+        : fileInfo.completeBaseName();
+    QString backupPath = fileInfo.dir().filePath(baseName + QStringLiteral(".broken.") + timestamp + QStringLiteral(".json"));
     int suffix = 1;
     while (QFile::exists(backupPath))
     {
         backupPath = fileInfo.dir().filePath(
-            QStringLiteral("web_config.broken.")
+            baseName
+            + QStringLiteral(".broken.")
             + timestamp
             + QStringLiteral("-")
             + QString::number(suffix)

@@ -1,9 +1,10 @@
 #include "Logger.h"
 
+#include "AppPaths.h"
+
 #include <QDateTime>
 #include <QDir>
 #include <QFile>
-#include <QStandardPaths>
 #include <QTextStream>
 
 namespace
@@ -11,6 +12,16 @@ namespace
 const QString LogFileName = QStringLiteral("StellarPet.log");
 constexpr qint64 MaxLogFileSize = 2 * 1024 * 1024;
 constexpr int MaxRotatedLogFiles = 3;
+
+bool shouldPersistLog(const QString &level)
+{
+    if (qEnvironmentVariableIntValue("STELLARPET_DEBUG_LOG") > 0)
+    {
+        return true;
+    }
+
+    return level == QStringLiteral("WARN") || level == QStringLiteral("ERROR");
+}
 }
 
 void Logger::info(const QString &message)
@@ -30,6 +41,11 @@ void Logger::error(const QString &message)
 
 void Logger::write(const QString &level, const QString &message)
 {
+    if (!shouldPersistLog(level))
+    {
+        return;
+    }
+
     QDir directory(logDirectoryPath());
     if (!directory.exists() && !directory.mkpath(QStringLiteral(".")))
     {
@@ -53,13 +69,7 @@ void Logger::write(const QString &level, const QString &message)
 
 QString Logger::logDirectoryPath()
 {
-    const QString configPath = QStandardPaths::writableLocation(QStandardPaths::AppConfigLocation);
-    if (!configPath.isEmpty())
-    {
-        return QDir(configPath).filePath(QStringLiteral("logs"));
-    }
-
-    return QDir(QDir::currentPath()).filePath(QStringLiteral("logs"));
+    return AppPaths::logDir();
 }
 
 QString Logger::logFilePath()

@@ -14,6 +14,7 @@ enum class WebProviderKind
     OpenAIChatSearch,
     GeminiGrounding,
     DeepSeekWebTools,
+    AnthropicWebSearch,
 };
 
 struct WebCapability
@@ -22,6 +23,7 @@ struct WebCapability
     WebProviderKind kind = WebProviderKind::None;
     QString statusText;
     QString userMessage;
+    bool autoNegotiated = false;
 };
 
 struct WebCitation
@@ -47,4 +49,5 @@ struct WebChatResponse
     QString errorMessage;
     QVector<WebCitation> citations;
     int httpStatus = 0;
+    bool inferredFromContent = false;
 };

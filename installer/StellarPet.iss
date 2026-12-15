@@ -1,9 +1,9 @@
 #define AppName "StellarPet"
 #ifndef AppVersion
-#define AppVersion "0.4.0"
+#define AppVersion "0.5.0"
 #endif
 #ifndef SourceDir
-#define SourceDir "..\dist\StellarPet-0.4.0-windows-x64"
+#define SourceDir "..\dist\StellarPet-0.5.0-windows-x64"
 #endif
 #ifndef OutputDir
 #define OutputDir "..\dist\installer"
@@ -47,8 +47,22 @@ Name: "chinesesimplified"; MessagesFile: ".\languages\ChineseSimplified.isl"
 Name: "desktopicon"; Description: "创建桌面快捷方式"; GroupDescription: "附加快捷方式："; Flags: unchecked
 Name: "startup"; Description: "开机自启动"; GroupDescription: "附加选项："; Flags: unchecked
 
+[InstallDelete]
+Type: files; Name: "{app}\QtDesktopPet.exe"
+Type: files; Name: "{app}\QtDesktopPetBridge.exe"
+Type: files; Name: "{app}\QtDesktopPetCharacterStudio.exe"
+Type: files; Name: "{app}\QtDesktopPetCharacterTool.exe"
+Type: files; Name: "{app}\portable.flag"
+Type: files; Name: "{userdesktop}\QtDesktopPet.lnk"
+Type: files; Name: "{userprograms}\QtDesktopPet\QtDesktopPet.lnk"
+Type: files; Name: "{userprograms}\QtDesktopPet\使用说明.lnk"
+Type: files; Name: "{userprograms}\QtDesktopPet\卸载 QtDesktopPet.lnk"
+Type: files; Name: "{group}\QtDesktopPet.lnk"
+Type: files; Name: "{group}\卸载 QtDesktopPet.lnk"
+Type: dirifempty; Name: "{userprograms}\QtDesktopPet"
+
 [Files]
-Source: "{#SourceDir}\*"; DestDir: "{app}"; Flags: ignoreversion recursesubdirs createallsubdirs
+Source: "{#SourceDir}\*"; DestDir: "{app}"; Excludes: "portable.flag"; Flags: ignoreversion recursesubdirs createallsubdirs
 
 [Registry]
 Root: HKCU; Subkey: "Software\Microsoft\Windows\CurrentVersion\Run"; ValueType: string; ValueName: "{#AppName}"; ValueData: """{app}\StellarPet.exe"""; Flags: uninsdeletevalue; Tasks: startup
@@ -65,6 +79,7 @@ Filename: "{app}\StellarPet.exe"; Description: "启动 {#AppName}"; Flags: nowai
 [Code]
 var
   DeleteUserDataAfterUninstall: Boolean;
+  CleanupAgentHooksAfterUninstall: Boolean;
 
 procedure DeleteDirIfExists(Path: String);
 begin
@@ -74,35 +89,148 @@ begin
   end;
 end;
 
+procedure KillProcessIfRunning(const ExeName: String);
+var
+  ResultCode: Integer;
+begin
+  Exec(ExpandConstant('{sys}\taskkill.exe'), '/F /IM ' + ExeName, '', SW_HIDE, ewWaitUntilTerminated, ResultCode);
+end;
+
+procedure KillRunningPetProcesses();
+begin
+  KillProcessIfRunning('StellarPet.exe');
+  KillProcessIfRunning('QtDesktopPet.exe');
+  KillProcessIfRunning('StellarPetBridge.exe');
+  KillProcessIfRunning('QtDesktopPetBridge.exe');
+end;
+
+function PrepareToInstall(var NeedsRestart: Boolean): String;
+begin
+  KillRunningPetProcesses();
+  Result := '';
+end;
+
 procedure CurStepChanged(CurStep: TSetupStep);
+var
+  ExePath: String;
+  ResultCode: Integer;
 begin
   if CurStep = ssPostInstall then
   begin
     // 清理旧版 QtDesktopPet 残留的开机自启动注册表项，避免旧路径失效。
     RegDeleteValue(HKCU, 'Software\Microsoft\Windows\CurrentVersion\Run', 'QtDesktopPet');
+    ExePath := ExpandConstant('{app}\StellarPet.exe');
+    if FileExists(ExePath) then
+    begin
+      Exec(ExePath, '--upgrade-legacy-hooks', '', SW_HIDE, ewWaitUntilTerminated, ResultCode);
+    end;
   end;
 end;
 
 function InitializeUninstall(): Boolean;
 var
-  Answer: Integer;
+  Form: TSetupForm;
+  PromptLabel: TNewStaticText;
+  DeleteDataCheck: TNewCheckBox;
+  CleanupHooksCheck: TNewCheckBox;
+  OkButton: TNewButton;
+  CancelButton: TNewButton;
 begin
-  Result := True;
   DeleteUserDataAfterUninstall := False;
-  Answer := MsgBox(
-    '是否同时删除 StellarPet 的用户配置、导入角色、聊天记录和日志（含历史 QtDesktopPet 数据）？' + #13#10 + #13#10 +
-    '这会删除当前用户的 StellarPet 与旧版 QtDesktopPet 本地数据，操作不可恢复。',
-    mbConfirmation,
-    MB_YESNO);
+  CleanupAgentHooksAfterUninstall := True;
 
-  if Answer = IDYES then
+  if UninstallSilent() then
   begin
-    DeleteUserDataAfterUninstall := True;
+    Result := True;
+    Exit;
+  end;
+
+  Form := CreateCustomForm(500, 210, False, True);
+  try
+    Form.Caption := '卸载 {#AppName}';
+
+    PromptLabel := TNewStaticText.Create(Form);
+    PromptLabel.Parent := Form;
+    PromptLabel.Left := 20;
+    PromptLabel.Top := 16;
+    PromptLabel.Width := 460;
+    PromptLabel.Height := 40;
+    PromptLabel.WordWrap := True;
+    PromptLabel.Caption := '准备卸载 {#AppName}。请按需选择附加清理项（默认仅卸载程序并清理外部 Agent 联动）：';
+
+    DeleteDataCheck := TNewCheckBox.Create(Form);
+    DeleteDataCheck.Parent := Form;
+    DeleteDataCheck.Left := 20;
+    DeleteDataCheck.Top := 68;
+    DeleteDataCheck.Width := 460;
+    DeleteDataCheck.Height := 24;
+    DeleteDataCheck.Checked := False;
+    DeleteDataCheck.Caption := '同时删除本地用户数据（配置、角色、聊天记忆与日志，含旧版数据）';
+
+    CleanupHooksCheck := TNewCheckBox.Create(Form);
+    CleanupHooksCheck.Parent := Form;
+    CleanupHooksCheck.Left := 20;
+    CleanupHooksCheck.Top := 102;
+    CleanupHooksCheck.Width := 460;
+    CleanupHooksCheck.Height := 24;
+    CleanupHooksCheck.Checked := True;
+    CleanupHooksCheck.Caption := '清理已挂载的外部 Agent 联动 Hook（Codex / Antigravity / DSH）';
+
+    OkButton := TNewButton.Create(Form);
+    OkButton.Parent := Form;
+    OkButton.Left := 304;
+    OkButton.Top := 160;
+    OkButton.Width := 84;
+    OkButton.Height := 28;
+    OkButton.Caption := '卸载';
+    OkButton.Default := True;
+    OkButton.ModalResult := mrOk;
+
+    CancelButton := TNewButton.Create(Form);
+    CancelButton.Parent := Form;
+    CancelButton.Left := 396;
+    CancelButton.Top := 160;
+    CancelButton.Width := 84;
+    CancelButton.Height := 28;
+    CancelButton.Caption := '取消';
+    CancelButton.Cancel := True;
+    CancelButton.ModalResult := mrCancel;
+
+    Form.ActiveControl := OkButton;
+    if Form.ShowModal() = mrOk then
+    begin
+      DeleteUserDataAfterUninstall := DeleteDataCheck.Checked;
+      CleanupAgentHooksAfterUninstall := CleanupHooksCheck.Checked;
+      Result := True;
+    end
+    else
+    begin
+      Result := False;
+    end;
+  finally
+    Form.Free;
   end;
 end;
 
 procedure CurUninstallStepChanged(CurUninstallStep: TUninstallStep);
+var
+  ExePath: String;
+  LegacyDesktopLink: String;
+  ResultCode: Integer;
 begin
+  if CurUninstallStep = usUninstall then
+  begin
+    KillRunningPetProcesses();
+    if CleanupAgentHooksAfterUninstall then
+    begin
+      ExePath := ExpandConstant('{app}\StellarPet.exe');
+      if FileExists(ExePath) then
+      begin
+        Exec(ExePath, '--cleanup-agent-hooks', '', SW_HIDE, ewWaitUntilTerminated, ResultCode);
+      end;
+    end;
+  end;
+
   if (CurUninstallStep = usPostUninstall) and DeleteUserDataAfterUninstall then
   begin
     DeleteDirIfExists(ExpandConstant('{userappdata}\StellarPet\StellarPet'));
@@ -115,5 +243,10 @@ begin
   begin
     RegDeleteValue(HKCU, 'Software\Microsoft\Windows\CurrentVersion\Run', '{#AppName}');
     RegDeleteValue(HKCU, 'Software\Microsoft\Windows\CurrentVersion\Run', 'QtDesktopPet');
+    LegacyDesktopLink := ExpandConstant('{userdesktop}\QtDesktopPet.lnk');
+    if FileExists(LegacyDesktopLink) then
+    begin
+      DeleteFile(LegacyDesktopLink);
+    end;
   end;
 end;

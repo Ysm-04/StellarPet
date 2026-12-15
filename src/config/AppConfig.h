@@ -18,7 +18,7 @@ struct AppConfig
     bool enableAnimationPrewarm = true;
     int animationCacheLimitMb = 180;
     bool unloadAnimationsWhenHidden = true;
-    QString characterId = QStringLiteral("shiroko");
+    QString characterId = QStringLiteral("claude");
     QString reminderSoundId = QStringLiteral("reminder_default");
     bool reminderSoundEnabled = true;
     double reminderSoundVolume = 0.8;
@@ -45,6 +45,7 @@ struct AppConfig
     bool enableGlobalShortcuts = true;
     QString toggleChatShortcut = QStringLiteral("Alt+Q");
     QString captureScreenShortcut = QStringLiteral("Alt+S");
+    QString toggleVisibilityShortcut = QStringLiteral("Alt+H");
     QString visionProviderMode = QStringLiteral("follow");
     QString visionModelOverride;
 };

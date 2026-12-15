@@ -29,14 +29,15 @@ public:
     void cancel() override;
 
 private:
-    QJsonObject buildPayload(const ChatRequest &request, bool stream) const;
+    QJsonObject buildPayload(const ChatRequest &request, bool stream, bool forceOmitTemperature = false) const;
     QUrl requestUrl() const;
     ChatResponse parseResponse(QNetworkReply *reply, const QByteArray &body) const;
     void sendChatRequestInternal(
         const ChatRequest &request,
         bool stream,
         StreamCallback streamCallback,
-        ResponseCallback callback);
+        ResponseCallback callback,
+        bool isTemperatureRetry = false);
     void handleStreamReadyRead();
     void processStreamBuffer();
     bool handleStreamPayload(const QByteArray &payload);
@@ -53,6 +54,7 @@ private:
     ResponseCallback m_callback;
     StreamCallback m_streamCallback;
     WebProtocolCodec::LeadingThinkStreamFilter m_thinkFilter;
+    ChatRequest m_currentRequest;
     QByteArray m_streamBuffer;
     QByteArray m_streamRawBody;
     QString m_streamedContent;
@@ -60,4 +62,6 @@ private:
     bool m_streaming = false;
     bool m_streamDone = false;
     bool m_sawSseData = false;
+    bool m_sentTemperature = false;
+    bool m_isTemperatureRetry = false;
 };

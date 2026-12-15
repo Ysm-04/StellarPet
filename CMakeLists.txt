@@ -1,6 +1,6 @@
 cmake_minimum_required(VERSION 3.20)
 
-project(StellarPet VERSION 0.4.0 LANGUAGES CXX)
+project(StellarPet VERSION 0.5.0 LANGUAGES CXX)
 
 # Some Chinese MSVC/CMake combinations misdecode the detected /showIncludes
 # prefix. Ninja then misses header dependencies and can mix incompatible ABIs.
@@ -34,6 +34,8 @@ qt_add_executable(StellarPet
     src/agent_bridge/AgentWindowActivator.cpp
     src/ai/AIDiagnostics.h
     src/ai/AIDiagnostics.cpp
+    src/ai/AIModelListFetcher.h
+    src/ai/AIModelListFetcher.cpp
     src/ai/AIProviderFactory.h
     src/ai/AIProviderFactory.cpp
     src/ai/ConversationManager.h
@@ -53,15 +55,12 @@ qt_add_executable(StellarPet
     src/ai/LongTermMemoryTypes.h
     src/ai/MultimodalMessageCodec.h
     src/ai/MultimodalMessageCodec.cpp
+    src/ai/AnthropicMessagesProvider.h
+    src/ai/AnthropicMessagesProvider.cpp
     src/ai/GoogleGeminiProvider.h
     src/ai/GoogleGeminiProvider.cpp
     src/ai/OpenAICompatibleProvider.h
     src/ai/OpenAICompatibleProvider.cpp
-    src/assistant/CommandDispatcher.h
-    src/assistant/CommandDispatcher.cpp
-    src/assistant/IntentRouter.h
-    src/assistant/IntentRouter.cpp
-    src/assistant/UserIntent.h
     src/character/IPetMediaBackend.h
     src/character/AlphaVideoBackend.h
     src/character/AlphaVideoBackend.cpp
@@ -89,6 +88,8 @@ qt_add_executable(StellarPet
     src/character/CharacterPackageRepository.cpp
     src/character/CharacterPersonaStore.h
     src/character/CharacterPersonaStore.cpp
+    src/character/CharacterZipArchive.h
+    src/character/CharacterZipArchive.cpp
     src/character/FrameAnimator.h
     src/character/FrameAnimator.cpp
     src/config/AIConfig.h
@@ -102,20 +103,10 @@ qt_add_executable(StellarPet
     src/config/SecretStore.cpp
     src/notification/NotificationDispatcher.h
     src/notification/NotificationDispatcher.cpp
-    src/reminder/ReminderCommandHandler.h
-    src/reminder/ReminderCommandHandler.cpp
-    src/reminder/ReminderManager.h
-    src/reminder/ReminderManager.cpp
-    src/reminder/ReminderParser.h
-    src/reminder/ReminderParser.cpp
     src/reminder/ReminderSoundPlayer.h
     src/reminder/ReminderSoundPlayer.cpp
     src/reminder/ReminderSoundRepository.h
     src/reminder/ReminderSoundRepository.cpp
-    src/reminder/ReminderStore.h
-    src/reminder/ReminderStore.cpp
-    src/reminder/ReminderTypes.h
-    src/reminder/ReminderTypes.cpp
     src/state/PetStateMachine.h
     src/state/PetStateMachine.cpp
     src/system/DesktopShortcutController.h
@@ -146,26 +137,14 @@ qt_add_executable(StellarPet
     src/ui/SettingsDialog.cpp
     src/ui/PetWindow.h
     src/ui/PetWindow.cpp
+    src/util/AppPaths.h
+    src/util/AppPaths.cpp
     src/util/Logger.h
     src/util/Logger.cpp
     src/util/MarkdownFormatter.h
     src/util/MarkdownFormatter.cpp
     src/util/ResourcePaths.h
     src/util/ResourcePaths.cpp
-    src/weather/WeatherConfig.h
-    src/weather/WeatherManager.h
-    src/weather/WeatherManager.cpp
-    src/weather/WeatherLocationResolver.h
-    src/weather/WeatherLocationResolver.cpp
-    src/weather/WeatherParser.h
-    src/weather/WeatherParser.cpp
-    src/weather/WeatherProviderCodec.h
-    src/weather/WeatherProviderCodec.cpp
-    src/weather/WeatherStore.h
-    src/weather/WeatherStore.cpp
-    src/weather/WeatherSummaryFormatter.h
-    src/weather/WeatherSummaryFormatter.cpp
-    src/weather/WeatherTypes.h
     src/web/WebCapabilityDetector.h
     src/web/WebCapabilityDetector.cpp
     src/web/WebChatManager.h
@@ -213,6 +192,7 @@ if (WIN32)
     set_source_files_properties(resources/icons/app_icon.rc
         PROPERTIES
             INCLUDE_DIRECTORIES "${CMAKE_CURRENT_SOURCE_DIR}/resources/icons"
+            OBJECT_DEPENDS "${CMAKE_CURRENT_SOURCE_DIR}/resources/icons/app_icon.ico"
     )
     target_sources(StellarPet PRIVATE resources/icons/app_icon.rc)
     add_custom_command(TARGET StellarPet POST_BUILD
@@ -299,12 +279,14 @@ if(PET_BUILD_CHARACTER_STUDIO)
         src/character/CharacterMediaSpec.cpp
         src/character/CharacterEffects.cpp
         src/character/CharacterPersonaStore.cpp
+        src/character/CharacterZipArchive.cpp
         src/character/AlphaVideoSpec.cpp
         src/character/WebpAnimationBackend.cpp
         src/config/ConfigManager.cpp
         src/config/AIConfig.cpp
         src/system/DesktopShortcutController.cpp
         src/util/ResourcePaths.cpp
+        src/util/AppPaths.cpp
         src/util/Logger.cpp)
     target_compile_definitions(PetCharacterAuthorCore PRIVATE PET_SOURCE_DIR="${CMAKE_CURRENT_SOURCE_DIR}")
     target_link_libraries(PetCharacterAuthorCore PUBLIC Qt6::Widgets Qt6::Multimedia)

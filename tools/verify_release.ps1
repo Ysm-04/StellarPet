@@ -83,7 +83,7 @@ $requiredFiles = @(
     "StellarPet.exe", "StellarPetBridge.exe",
     "Qt6Core.dll", "Qt6Gui.dll", "Qt6Widgets.dll", "Qt6Network.dll", "Qt6Multimedia.dll",
     "platforms\qwindows.dll", "tls\qschannelbackend.dll", "qt.conf",
-    "resources\characters\shiroko\character.json", "resources\icons\app_icon.ico",
+    "resources\characters\claude\character.json", "resources\icons\app_icon.ico",
     "resources\sounds\reminders\reminder_default.wav", "LICENSE", "README.md", "使用说明.md", "CHANGELOG.md",
     "docs\character-studio.md", "docs\character-package-v2.md", "examples\character_effects\character.json",
     "examples\agent_bridge\README.md", "examples\agent_bridge\codex.hooks.json",

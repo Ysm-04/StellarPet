@@ -46,6 +46,7 @@ function Should-ExcludeDirectory([string]$RelativePath) {
         "internal",
         "reports",
         "config",
+        "data",
         "logs"
     )) {
         return $true
@@ -57,6 +58,7 @@ function Should-ExcludeDirectory([string]$RelativePath) {
 function Should-ExcludeFile([string]$RelativePath) {
     $fileName = [System.IO.Path]::GetFileName($RelativePath).ToLowerInvariant()
     if ($fileName -in @(
+        "portable.flag",
         "readme.dev.md"
     )) {
         return $true
@@ -142,7 +144,7 @@ foreach ($name in $publicDocFiles) {
     Copy-Item -LiteralPath (Join-Path $repoRoot "docs/$name") -Destination (Join-Path $outputPath "docs/$name")
 }
 
-foreach ($forbiddenRoot in @("internal", "output", "reports", "build", "dist", "release_packages", ".git", ".agents", "config", "logs")) {
+foreach ($forbiddenRoot in @("internal", "output", "reports", "build", "dist", "release_packages", ".git", ".agents", "config", "data", "logs")) {
     if (Test-Path -LiteralPath (Join-Path $outputPath $forbiddenRoot)) {
         throw "Public export isolation failed; forbidden directory was copied: $forbiddenRoot"
     }

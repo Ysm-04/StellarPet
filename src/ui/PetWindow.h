@@ -8,7 +8,6 @@
 #include "../character/CharacterPackage.h"
 #include "../character/FrameAnimator.h"
 #include "../config/AppConfig.h"
-#include "../reminder/ReminderTypes.h"
 #include "../web/WebChatTypes.h"
 #include "../state/PetStateMachine.h"
 
@@ -31,10 +30,12 @@ class QMenu;
 class QDragEnterEvent;
 class QDropEvent;
 class QHideEvent;
+class QMimeData;
 class QMoveEvent;
 class QPixmap;
 class QShowEvent;
 struct AIConfig;
+struct CharacterPackageValidationResult;
 class AgentStatusBar;
 class AgentStatusServer;
 class ChatBubble;
@@ -47,11 +48,9 @@ class LongTermMemoryExtractor;
 class LongTermMemoryStore;
 class NotificationDispatcher;
 class PetView;
-class ReminderManager;
 class ReminderSoundPlayer;
 class ScreenCaptureController;
 class WebChatManager;
-class WeatherManager;
 
 class PetWindow : public QWidget
 {
@@ -61,7 +60,7 @@ public:
 
     void applyAppConfig(const AppConfig &config);
     AppConfig currentAppConfig() const;
-    void openSettingsDialog();
+    void openSettingsDialog(int initialPageIndex = -1);
     void activateFromExternalInstance();
     void setSettingsFallbackInContextMenuEnabled(bool enabled);
     void setTrayNotificationCallback(std::function<bool(const QString &, const QString &)> callback);
@@ -86,11 +85,18 @@ private:
     PetWindow(QWidget *parent, const AppConfig &initialConfig);
     void loadInitialImage();
     bool loadCharacterPackage(const QString &characterId, bool centerWindow);
+    bool switchActiveCharacterQuickly(const QString &characterId);
+    bool switchActiveAIProviderQuickly(const QString &providerId, const QString &modelOverride = QString());
+    bool tryHandleCharacterPackageDrop(const QMimeData *mimeData);
+    void promptAndImportCharacterDirectory(
+        const QString &resolvedSourceDir,
+        const CharacterPackageValidationResult &validation);
     void refreshActiveCharacterPersona();
     void buildAnimationClips();
     void addStateTestActions(QMenu *menu);
     void configureGlobalShortcuts();
     void toggleChatInputFromShortcut();
+    void togglePetVisibilityFromShortcut();
     void startRegionScreenCapture();
     void startFullScreenCapture();
     bool isScreenCaptureBusy() const;
@@ -103,26 +109,12 @@ private:
     bool submitWebChatMessage(const QString &message, const QVector<ChatAttachment> &attachments = {});
     bool handleLongTermMemoryChatMessage(const QString &message);
     void triggerLongTermMemoryExtractionIfNeeded(const QString &userMessage, const QString &assistantMessage);
-    bool handleReminderChatMessage(const QString &message);
-    bool handleWeatherChatMessage(const QString &message);
     bool hasActiveWebRequest() const;
-    QString formatWebChatResponseForDisplay(const WebChatResponse &response) const;
+    QString formatWebChatResponseForDisplay(const WebChatResponse &response, bool isOfficialWebHost = true) const;
     QString formatWebChatResponseForHistory(const WebChatResponse &response) const;
     void refreshChatInputWebToggle();
     void saveWebTogglePreference(bool webEnabled);
-    void handleTriggeredReminder(const ReminderItem &item);
     void playReminderSound();
-    void showReminderNotification(const ReminderItem &item);
-    bool shouldNotifyOnlyForReminder() const;
-    void enqueueVisibleTriggeredReminder(const ReminderItem &item);
-    void showNextTriggeredReminder();
-    void finishActiveTriggeredReminder(bool hideBubble);
-    void showTriggeredReminder(const ReminderItem &item);
-    void ensureReminderActionPanel();
-    void showReminderActions(const ReminderItem &item);
-    void hideReminderActions();
-    void updateReminderActionPosition();
-    void snoozeTriggeredReminder(const ReminderItem &item);
     void clearConversation();
     void cancelActiveAIRequest();
     void showConversationHistory();
@@ -208,12 +200,9 @@ private:
     std::unique_ptr<LongTermMemoryStore> m_longTermMemoryStore;
     std::unique_ptr<LongTermMemoryExtractor> m_longTermMemoryExtractor;
     std::unique_ptr<NotificationDispatcher> m_notificationDispatcher;
-    std::unique_ptr<ReminderManager> m_reminderManager;
     std::unique_ptr<ReminderSoundPlayer> m_reminderSoundPlayer;
     std::unique_ptr<ScreenCaptureController> m_screenCaptureController;
     std::unique_ptr<WebChatManager> m_webChatManager;
-    std::unique_ptr<WeatherManager> m_weatherManager;
-    std::unique_ptr<QWidget> m_reminderActionPanel;
     PetView *m_petView;
     QTimer m_idleBehaviorTimer;
     QTimer m_behaviorReturnTimer;
@@ -248,8 +237,6 @@ private:
     QString m_streamingAssistantText;
     QString m_fallbackBadgeState;
     QStringList m_animationPrewarmQueue;
-    QVector<ReminderItem> m_pendingVisibleTriggeredReminders;
-    ReminderItem m_activeTriggeredReminder;
     QDate m_lateNightCareDate;
     qint64 m_clipAccessSerial = 0;
     qint64 m_lastTouchInteractionMs = -1;
@@ -269,7 +256,6 @@ private:
     bool m_streamingTalkStarted = false;
     bool m_explicitMemoryExtractionActive = false;
     bool m_settingsFallbackInContextMenuEnabled = true;
-    bool m_hasActiveTriggeredReminder = false;
     bool m_transientCaptureHiding = false;
     mutable qint64 m_visiblePetRectPixmapKey = 0;
     mutable QRect m_visiblePetRectCache;

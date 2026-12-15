@@ -4,8 +4,10 @@
 #include "../config/AIConfig.h"
 
 #include <QJsonArray>
+#include <QJsonObject>
 #include <QJsonValue>
 #include <QString>
+#include <QUrl>
 #include <QVector>
 
 namespace MultimodalMessageCodec
@@ -20,10 +22,16 @@ QString decorateHistoryUserContent(const QString &userText, const QVector<ChatAt
 QString defaultImagePrompt();
 QString stripLeadingThinkBlocks(QString text);
 bool modelSupportsSamplingTemperature(const QString &model);
+bool isTemperatureUnsupportedError(int httpStatus, const QString &errorMessage);
+void markModelTemperatureUnsupported(const QString &model);
+double effectiveSamplingTemperature(const AIConfig &config);
 
 QJsonValue buildOpenAIChatContent(const ChatMessage &message);
 QJsonValue buildOpenAIResponsesContent(const ChatMessage &message);
 QJsonArray buildGeminiParts(const ChatMessage &message);
+QJsonValue buildAnthropicContent(const ChatMessage &message);
+QJsonObject buildAnthropicMessagesPayload(const ChatRequest &request, const AIConfig &config, bool stream);
+QUrl buildAnthropicMessagesUrl(const AIConfig &config);
 
 bool isKnownTextOnlyVisionTarget(
     const AIConfig &config,

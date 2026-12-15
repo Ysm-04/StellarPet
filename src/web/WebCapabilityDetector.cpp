@@ -6,8 +6,7 @@ namespace
 {
 QString normalizedProviderName(const QString &provider)
 {
-    const QString normalized = provider.trimmed().toLower();
-    return normalized.isEmpty() ? QStringLiteral("custom") : normalized;
+    return normalizeAIProviderId(provider);
 }
 
 bool isOfficialHost(const QString &baseUrl, const QString &expectedHost)
@@ -17,6 +16,12 @@ bool isOfficialHost(const QString &baseUrl, const QString &expectedHost)
     return url.isValid()
         && (scheme == QStringLiteral("https") || scheme == QStringLiteral("http"))
         && url.host().compare(expectedHost, Qt::CaseInsensitive) == 0;
+}
+
+bool isMoonshotOfficialHost(const QString &baseUrl)
+{
+    return isOfficialHost(baseUrl, QStringLiteral("api.moonshot.cn"))
+        || isOfficialHost(baseUrl, QStringLiteral("api.moonshot.ai"));
 }
 
 bool isDashScopeCompatibleHost(const QString &baseUrl)
@@ -30,7 +35,48 @@ bool isDashScopeCompatibleHost(const QString &baseUrl)
 
     const QString host = url.host();
     return host.compare(QStringLiteral("dashscope.aliyuncs.com"), Qt::CaseInsensitive) == 0
-        || host.compare(QStringLiteral("dashscope-intl.aliyuncs.com"), Qt::CaseInsensitive) == 0;
+        || host.compare(QStringLiteral("dashscope-intl.aliyuncs.com"), Qt::CaseInsensitive) == 0
+        || host.compare(QStringLiteral("dashscope-us.aliyuncs.com"), Qt::CaseInsensitive) == 0
+        || host.endsWith(QStringLiteral(".maas.aliyuncs.com"), Qt::CaseInsensitive);
+}
+
+bool prefersOpenAIResponsesInAutoMode(const AIConfig &config)
+{
+    const QString trimmedBase = config.baseUrl.trimmed();
+    const QString trimmedPath = config.path.trimmed();
+    if (trimmedBase.endsWith(QStringLiteral("/responses"), Qt::CaseInsensitive)
+        || trimmedPath.endsWith(QStringLiteral("/responses"), Qt::CaseInsensitive))
+    {
+        return true;
+    }
+
+    const QString rawModel = config.model.trimmed().toLower();
+    QString model = rawModel;
+    const qsizetype slashPos = model.lastIndexOf(QLatin1Char('/'));
+    if (slashPos >= 0)
+    {
+        model = model.mid(slashPos + 1);
+    }
+
+    const bool explicitChatSearchModel =
+        rawModel.contains(QStringLiteral("search"))
+        || rawModel.contains(QStringLiteral(":online"))
+        || rawModel.endsWith(QStringLiteral("-online"))
+        || rawModel.startsWith(QStringLiteral("perplexity/"))
+        || model.startsWith(QStringLiteral("sonar"));
+    if (explicitChatSearchModel)
+    {
+        return false;
+    }
+
+    return model.startsWith(QStringLiteral("gpt-4.1"))
+        || model.startsWith(QStringLiteral("gpt-5"))
+        || model.startsWith(QStringLiteral("gpt-6"))
+        || model.startsWith(QStringLiteral("gpt-7"))
+        || model.startsWith(QStringLiteral("o1"))
+        || model.startsWith(QStringLiteral("o3"))
+        || model.startsWith(QStringLiteral("o4"))
+        || model.startsWith(QStringLiteral("codex"));
 }
 
 bool isOpenAICompatibleProtocol(const AIConfig &config)
@@ -41,6 +87,24 @@ bool isOpenAICompatibleProtocol(const AIConfig &config)
 bool isGeminiProtocol(const AIConfig &config)
 {
     return config.protocol == QStringLiteral("google-generative-language");
+}
+
+bool isAnthropicProtocol(const AIConfig &config)
+{
+    return config.protocol == QStringLiteral("anthropic-messages");
+}
+
+QString protocolDisplayName(const AIConfig &config)
+{
+    if (isAnthropicProtocol(config))
+    {
+        return QStringLiteral("Anthropic Messages 原生");
+    }
+    if (isGeminiProtocol(config))
+    {
+        return QStringLiteral("Google Gemini 原生");
+    }
+    return QStringLiteral("OpenAI Compatible");
 }
 
 bool hasApiKeyReference(const AIConfig &config)
@@ -90,7 +154,7 @@ WebCapability detectManualMode(const AIConfig &config, const QString &mode)
         {
             return protocolMismatchCapability(
                 QStringLiteral("OpenAI Responses"),
-                QStringLiteral("Google Gemini 原生"));
+                protocolDisplayName(config));
         }
 
         if (isOfficialHost(config.baseUrl, QStringLiteral("api.openai.com")))
@@ -117,7 +181,7 @@ WebCapability detectManualMode(const AIConfig &config, const QString &mode)
         {
             return protocolMismatchCapability(
                 QStringLiteral("OpenAI Chat 兼容"),
-                QStringLiteral("Google Gemini 原生"));
+                protocolDisplayName(config));
         }
 
         return {
@@ -134,7 +198,7 @@ WebCapability detectManualMode(const AIConfig &config, const QString &mode)
         {
             return protocolMismatchCapability(
                 QStringLiteral("DeepSeek 原生联网"),
-                QStringLiteral("Google Gemini 原生"));
+                protocolDisplayName(config));
         }
 
         if (isOfficialHost(config.baseUrl, QStringLiteral("api.deepseek.com")))
@@ -185,6 +249,33 @@ WebCapability detectManualMode(const AIConfig &config, const QString &mode)
         };
     }
 
+    if (mode == QStringLiteral("anthropic-web-search"))
+    {
+        if (!isAnthropicProtocol(config))
+        {
+            return protocolMismatchCapability(
+                QStringLiteral("Anthropic 原生联网"),
+                protocolDisplayName(config));
+        }
+
+        if (isOfficialHost(config.baseUrl, QStringLiteral("api.anthropic.com")))
+        {
+            return {
+                true,
+                WebProviderKind::AnthropicWebSearch,
+                QStringLiteral("Anthropic Claude 官方联网能力可用"),
+                QStringLiteral("当前 Claude 官方配置支持原生联网工具（web_search）。")
+            };
+        }
+
+        return {
+            true,
+            WebProviderKind::AnthropicWebSearch,
+            QStringLiteral("Anthropic 原生联网已启用（中转/自定义）"),
+            QStringLiteral("已手动指定 Anthropic 原生联网（web_search_20250305），中转站需直连或透传官方工具，建议先点击测试确认。")
+        };
+    }
+
     return {
         false,
         WebProviderKind::None,
@@ -208,6 +299,8 @@ QString providerKindName(WebProviderKind kind)
         return QStringLiteral("Gemini Google Search");
     case WebProviderKind::DeepSeekWebTools:
         return QStringLiteral("DeepSeek Web Search");
+    case WebProviderKind::AnthropicWebSearch:
+        return QStringLiteral("Anthropic Web Search");
     case WebProviderKind::None:
         return QStringLiteral("None");
     }
@@ -234,6 +327,12 @@ QString normalizedProviderMode(const QString &mode)
     {
         return QStringLiteral("deepseek-web-tools");
     }
+    if (normalized == QStringLiteral("anthropic")
+        || normalized == QStringLiteral("claude")
+        || normalized == QStringLiteral("anthropic-web-search"))
+    {
+        return QStringLiteral("anthropic-web-search");
+    }
     return QStringLiteral("auto");
 }
 
@@ -254,6 +353,32 @@ WebCapability detect(const AIConfig &config, const WebConfig &webConfig)
     if (mode != QStringLiteral("auto"))
     {
         return detectManualMode(config, mode);
+    }
+
+    if (isAnthropicProtocol(config))
+    {
+        if (!hasCompleteAIConfig(config))
+        {
+            return missingAIConfigCapability();
+        }
+
+        if (isOfficialHost(config.baseUrl, QStringLiteral("api.anthropic.com")))
+        {
+            return {
+                true,
+                WebProviderKind::AnthropicWebSearch,
+                QStringLiteral("Anthropic Claude 官方联网能力可用"),
+                QStringLiteral("当前 Claude 官方配置支持原生联网工具（web_search）。")
+            };
+        }
+
+        return {
+            true,
+            WebProviderKind::AnthropicWebSearch,
+            QStringLiteral("Anthropic 协议联网自动适配（中转/自定义）"),
+            QStringLiteral("当前为 Anthropic 协议自定义/中转地址，自动启用原生 web_search 工具，建议点击“测试联网模式”确认。"),
+            true
+        };
     }
 
     if (isGeminiProtocol(config))
@@ -277,55 +402,26 @@ WebCapability detect(const AIConfig &config, const WebConfig &webConfig)
             true,
             WebProviderKind::GeminiGrounding,
             QStringLiteral("Gemini 协议联网可用（中转/自定义）"),
-            QStringLiteral("当前为 Gemini 原生协议自定义/中转地址，将尝试发送 Google Search 联网参数，建议先在设置页点击“测试联网模式”确认。")
+            QStringLiteral("当前为 Gemini 原生协议自定义/中转地址，将尝试发送 Google Search 联网参数，建议先在设置页点击“测试联网模式”确认。"),
+            true
         };
     }
 
-    if (isOpenAICompatibleProtocol(config) && isDashScopeCompatibleHost(config.baseUrl))
+    if (isOpenAICompatibleProtocol(config))
     {
         if (!hasCompleteAIConfig(config))
         {
             return missingAIConfigCapability();
         }
 
-        return {
-            true,
-            WebProviderKind::OpenAIResponses,
-            QStringLiteral("阿里百炼 Responses 联网能力可用"),
-            QStringLiteral("当前阿里百炼兼容接口自动启用 OpenAI Responses 联网（/responses + web_search）。")
-        };
-    }
-
-    if (provider == QStringLiteral("openai") && isOpenAICompatibleProtocol(config))
-    {
-        if (!hasCompleteAIConfig(config))
-        {
-            return missingAIConfigCapability();
-        }
-
-        if (isOfficialHost(config.baseUrl, QStringLiteral("api.openai.com")))
+        if (isMoonshotOfficialHost(config.baseUrl))
         {
             return {
-                true,
-                WebProviderKind::OpenAIResponses,
-                QStringLiteral("OpenAI 官方联网能力可用"),
-                QStringLiteral("当前 OpenAI 官方配置支持联网模式。")
+                false,
+                WebProviderKind::None,
+                QStringLiteral("Kimi 官方多轮联网暂未内置"),
+                QStringLiteral("Moonshot 官方 $web_search 需多轮工具回传，当前直连暂未内置；切至直连 Kimi 时输入框“联网”开关将自动置灰，常规对话与多模态识图正常可用。若通过自带单轮搜索的中转站调用 Kimi 模型仍可使用联网。")
             };
-        }
-
-        return {
-            false,
-            WebProviderKind::None,
-            QStringLiteral("OpenAI 中转地址需手动选择联网协议"),
-            QStringLiteral("当前 Base URL 不是官方 api.openai.com，自动模式无法确认中转站支持的联网协议。请在设置页“联网模式”中手动选择 OpenAI Responses 或 OpenAI Chat 兼容模式，并点击测试。")
-        };
-    }
-
-    if (provider == QStringLiteral("deepseek") && isOpenAICompatibleProtocol(config))
-    {
-        if (!hasCompleteAIConfig(config))
-        {
-            return missingAIConfigCapability();
         }
 
         if (isOfficialHost(config.baseUrl, QStringLiteral("api.deepseek.com")))
@@ -338,21 +434,34 @@ WebCapability detect(const AIConfig &config, const WebConfig &webConfig)
             };
         }
 
-        return {
-            false,
-            WebProviderKind::None,
-            QStringLiteral("DeepSeek 中转地址需手动选择联网协议"),
-            QStringLiteral("当前 Base URL 不是官方 api.deepseek.com，第三方托管渠道可能不含 DeepSeek 原生搜索。若中转站透传官方 Web Tools，请在设置页“联网模式”中手动选择 DeepSeek 原生联网并点击测试。")
-        };
-    }
+        if (isOfficialHost(config.baseUrl, QStringLiteral("api.openai.com")))
+        {
+            const bool useChatSearch = config.model.trimmed().contains(QStringLiteral("search"), Qt::CaseInsensitive);
+            return {
+                true,
+                useChatSearch ? WebProviderKind::OpenAIChatSearch : WebProviderKind::OpenAIResponses,
+                QStringLiteral("OpenAI 官方联网能力可用"),
+                QStringLiteral("当前 OpenAI 官方配置支持联网模式。")
+            };
+        }
 
-    if (provider == QStringLiteral("custom"))
-    {
+        if (isDashScopeCompatibleHost(config.baseUrl))
+        {
+            return {
+                true,
+                WebProviderKind::OpenAIResponses,
+                QStringLiteral("阿里百炼 Responses 联网能力可用"),
+                QStringLiteral("当前阿里百炼兼容接口自动启用 OpenAI Responses 联网（/responses + web_search）。")
+            };
+        }
+
+        const bool preferResponses = prefersOpenAIResponsesInAutoMode(config);
         return {
-            false,
-            WebProviderKind::None,
-            QStringLiteral("自定义 Provider 需手动指定联网协议"),
-            QStringLiteral("自定义 OpenAI 兼容接口在自动模式下无法确认联网协议。若中转站支持原生联网，请在设置页“联网模式”中手动选择 OpenAI Responses、OpenAI Chat 兼容模式或 DeepSeek 原生联网，并点击测试。")
+            true,
+            preferResponses ? WebProviderKind::OpenAIResponses : WebProviderKind::OpenAIChatSearch,
+            QStringLiteral("OpenAI 兼容联网自动适配（中转/自定义）"),
+            QStringLiteral("已按当前接口与模型自动适配联网协议（如遇端点不兼容将自动单次回退兼容），建议点击“测试联网模式”验证。"),
+            true
         };
     }
 

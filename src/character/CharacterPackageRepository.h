@@ -23,6 +23,22 @@ struct CharacterPackageValidationResult
     QString errorMessage;
 };
 
+struct PreparedCharacterArchive
+{
+    PreparedCharacterArchive() = default;
+    ~PreparedCharacterArchive();
+    PreparedCharacterArchive(const PreparedCharacterArchive &) = delete;
+    PreparedCharacterArchive &operator=(const PreparedCharacterArchive &) = delete;
+    PreparedCharacterArchive(PreparedCharacterArchive &&other) noexcept;
+    PreparedCharacterArchive &operator=(PreparedCharacterArchive &&other) noexcept;
+
+    void cleanup();
+
+    QString stagingRootPath;
+    QString resolvedPackagePath;
+    CharacterPackageValidationResult validation;
+};
+
 class CharacterPackageRepository
 {
 public:
@@ -41,6 +57,10 @@ public:
     static bool hasBuiltInPackage(const QString &characterId);
     static bool hasUserPackage(const QString &characterId);
     static QVector<CharacterPackageInfo> availablePackages();
+    static bool resolvePackageDirectory(
+        const QString &sourceDirectoryPath,
+        QString *resolvedDirectoryPath,
+        QString *errorMessage = nullptr);
     static CharacterPackageValidationResult validatePackageDirectoryWithDetails(const QString &directoryPath);
     static bool validatePackageDirectory(
         const QString &directoryPath,
@@ -49,6 +69,12 @@ public:
         QString *errorMessage = nullptr);
     static bool importPackageDirectory(
         const QString &sourceDirectoryPath,
+        bool overwrite,
+        QString *importedCharacterId = nullptr,
+        QString *errorMessage = nullptr);
+    static PreparedCharacterArchive preparePackageArchive(const QString &archiveFilePath);
+    static bool importPackageArchive(
+        const QString &archiveFilePath,
         bool overwrite,
         QString *importedCharacterId = nullptr,
         QString *errorMessage = nullptr);

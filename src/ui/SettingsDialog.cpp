@@ -1,5 +1,6 @@
 #include "SettingsDialog.h"
 
+#include "../ai/AIModelListFetcher.h"
 #include "../ai/AIProviderFactory.h"
 #include "../ai/LLMTypes.h"
 #include "../ai/LongTermMemoryStore.h"
@@ -8,18 +9,19 @@
 #include "../config/SecretStore.h"
 #include "../reminder/ReminderSoundRepository.h"
 #include "../system/DesktopShortcutController.h"
+#include "../system/StartupManager.h"
 #include "../web/WebCapabilityDetector.h"
 #include "../web/WebChatManager.h"
-#include "../weather/WeatherManager.h"
-#include "../weather/WeatherProviderCodec.h"
+#include "../web/WebProtocolCodec.h"
 
 #include <QAbstractButton>
 #include <QAbstractItemView>
 #include <QCheckBox>
 #include <QCloseEvent>
 #include <QComboBox>
+#include <QCompleter>
 #include <QCoreApplication>
-#include <QDateTimeEdit>
+#include <QDate>
 #include <QDesktopServices>
 #include <QDialogButtonBox>
 #include <QDoubleSpinBox>
@@ -54,6 +56,7 @@
 #include <QSignalBlocker>
 #include <QSpinBox>
 #include <QStackedWidget>
+#include <QStringListModel>
 #include <QStyle>
 #include <QStringList>
 #include <QTextStream>
@@ -70,50 +73,21 @@
 
 namespace
 {
-constexpr int ReminderHistoryRetentionDays = 20;
-
 QString normalizedProviderName(const QString &provider)
 {
-    const QString normalized = provider.trimmed().toLower();
-    if (normalized == QStringLiteral("claude") || normalized == QStringLiteral("calude"))
-    {
-        return QStringLiteral("custom");
-    }
-
-    return normalized.isEmpty() ? QStringLiteral("custom") : normalized;
+    const QString normalized = normalizeAIProviderId(provider);
+    return isValidAIProviderId(normalized) ? normalized : QStringLiteral("custom");
 }
 
 QString providerDisplayName(const QString &provider)
 {
-    const QString normalized = normalizedProviderName(provider);
-    if (normalized == QStringLiteral("openai"))
-    {
-        return QStringLiteral("OpenAI");
-    }
-    if (normalized == QStringLiteral("google"))
-    {
-        return QStringLiteral("Google");
-    }
-    if (normalized == QStringLiteral("deepseek"))
-    {
-        return QStringLiteral("DeepSeek");
-    }
-    if (normalized == QStringLiteral("custom"))
-    {
-        return QStringLiteral("Custom");
-    }
-
-    return provider.trimmed().isEmpty() ? QStringLiteral("Custom") : provider.trimmed();
+    return aiProviderDisplayName(normalizedProviderName(provider));
 }
 
 void initializeProviderWebModes(WebConfig &webConfig, const AIConfigStore &store)
 {
-    QStringList providers = {
-        QStringLiteral("openai"),
-        QStringLiteral("google"),
-        QStringLiteral("deepseek"),
-        QStringLiteral("custom"),
-    };
+    QStringList providers = builtInAIProviderIds();
+    providers.append(orderedCustomAIProviderIds(store));
     for (auto it = store.providers.constBegin(); it != store.providers.constEnd(); ++it)
     {
         const QString normalized = normalizedProviderName(it.key());
@@ -176,83 +150,6 @@ QString userVisibleErrorMessage(const ChatResponse &response)
     return message;
 }
 
-QString reminderStatusDisplayText(ReminderStatus status)
-{
-    switch (status)
-    {
-    case ReminderStatus::Pending:
-        return QStringLiteral("待提醒");
-    case ReminderStatus::Triggered:
-        return QStringLiteral("已触发");
-    case ReminderStatus::Canceled:
-        return QStringLiteral("已取消");
-    }
-
-    return QStringLiteral("待提醒");
-}
-
-bool reminderMatchesStatusFilter(const ReminderItem &item, const QString &filter)
-{
-    if (filter == QStringLiteral("all"))
-    {
-        return true;
-    }
-
-    if (filter == QStringLiteral("pending"))
-    {
-        return item.status == ReminderStatus::Pending;
-    }
-
-    if (filter == QStringLiteral("triggered"))
-    {
-        return item.status == ReminderStatus::Triggered;
-    }
-
-    if (filter == QStringLiteral("canceled"))
-    {
-        return item.status == ReminderStatus::Canceled;
-    }
-
-    return item.status == ReminderStatus::Pending;
-}
-
-bool isFinishedReminder(const ReminderItem &item)
-{
-    return item.status == ReminderStatus::Triggered || item.status == ReminderStatus::Canceled;
-}
-
-QDateTime reminderFinishedReferenceTime(const ReminderItem &item)
-{
-    return item.finishedAt.isValid() ? item.finishedAt : item.remindAt;
-}
-
-bool hasPrunableFinishedReminders(const QVector<ReminderItem> &reminders, int retentionDays)
-{
-    const QDateTime cutoff = QDateTime::currentDateTime().addDays(-qMax(0, retentionDays));
-    for (const ReminderItem &item : reminders)
-    {
-        if (isFinishedReminder(item) && reminderFinishedReferenceTime(item) < cutoff)
-        {
-            return true;
-        }
-    }
-
-    return false;
-}
-
-const ReminderItem *findReminderById(const QVector<ReminderItem> &reminders, const QString &id)
-{
-    for (const ReminderItem &item : reminders)
-    {
-        if (item.id == id)
-        {
-            return &item;
-        }
-    }
-
-    return nullptr;
-}
-
 const LongTermMemoryItem *findLongTermMemoryById(const QVector<LongTermMemoryItem> &items, const QString &id)
 {
     for (const LongTermMemoryItem &item : items)
@@ -273,68 +170,10 @@ QString longTermMemoryTimeText(const QDateTime &dateTime)
         : QStringLiteral("-");
 }
 
-QString weatherLocationDisplayName(const WeatherLocation &location)
-{
-    QStringList parts;
-    if (!location.cityName.trimmed().isEmpty())
-    {
-        parts.append(location.cityName.trimmed());
-    }
-    if (!location.adminName.trimmed().isEmpty() && location.adminName.trimmed() != location.cityName.trimmed())
-    {
-        parts.append(location.adminName.trimmed());
-    }
-    if (!location.countryName.trimmed().isEmpty() && location.countryName.trimmed() != location.adminName.trimmed())
-    {
-        parts.append(location.countryName.trimmed());
-    }
-    return parts.isEmpty() ? QStringLiteral("未知地点") : parts.join(QStringLiteral("，"));
-}
-
-QString weatherCandidateDisplayName(const WeatherLocationCandidate &candidate)
-{
-    QStringList parts;
-    if (!candidate.cityName.trimmed().isEmpty())
-    {
-        parts.append(candidate.cityName.trimmed());
-    }
-    if (!candidate.adminName.trimmed().isEmpty() && candidate.adminName.trimmed() != candidate.cityName.trimmed())
-    {
-        parts.append(candidate.adminName.trimmed());
-    }
-    if (!candidate.countryName.trimmed().isEmpty() && candidate.countryName.trimmed() != candidate.adminName.trimmed())
-    {
-        parts.append(candidate.countryName.trimmed());
-    }
-    return parts.isEmpty() ? QStringLiteral("未知地点") : parts.join(QStringLiteral("，"));
-}
-
-QString weatherLocationTestDisplayText(const LocationTestResult &result)
-{
-    QString text = QStringLiteral("匹配结果：%1。").arg(weatherLocationDisplayName(result.selectedLocation));
-    if (!result.hasAmbiguity || result.candidates.size() <= 1)
-    {
-        return text;
-    }
-
-    QStringList otherCandidates;
-    const int maxOtherCandidateCount = qMin(3, result.candidates.size() - 1);
-    for (int index = 1; index <= maxOtherCandidateCount; ++index)
-    {
-        otherCandidates.append(weatherCandidateDisplayName(result.candidates.at(index)));
-    }
-
-    if (!otherCandidates.isEmpty())
-    {
-        text += QStringLiteral(" 可能存在同名城市，其他候选：%1。").arg(otherCandidates.join(QStringLiteral("；")));
-    }
-    return text;
-}
-
-QString webCapabilityDisplayText(const QString &provider, const WebCapability &capability)
+QString webCapabilityDisplayText(const QString &providerDisplay, const WebCapability &capability)
 {
     const QString state = capability.supported ? QStringLiteral("可用") : QStringLiteral("不可用");
-    return QStringLiteral("当前服务商 [%1] 联网能力：%2。%3").arg(providerDisplayName(provider), state, capability.userMessage);
+    return QStringLiteral("当前服务商 [%1] 联网能力：%2。%3").arg(providerDisplay, state, capability.userMessage);
 }
 
 QString chatRoleDisplayText(const QString &role)
@@ -442,145 +281,6 @@ bool writeBytesAtomically(const QString &filePath, const QByteArray &payload, QS
 
     return true;
 }
-
-class ReminderEditDialog : public QDialog
-{
-public:
-    explicit ReminderEditDialog(const ReminderItem &item, QWidget *parent = nullptr)
-        : QDialog(parent)
-        , m_titleEdit(new QLineEdit(this))
-        , m_dateTimeEdit(new QDateTimeEdit(this))
-        , m_recurrenceComboBox(new QComboBox(this))
-        , m_weekdayComboBox(new QComboBox(this))
-        , m_monthDaySpinBox(new QSpinBox(this))
-    {
-        setWindowTitle(QStringLiteral("编辑提醒"));
-        setModal(true);
-        resize(420, 240);
-
-        m_titleEdit->setText(item.title);
-
-        const QDateTime minimumDateTime = QDateTime::currentDateTime().addSecs(1);
-        const QDateTime selectedDateTime = item.remindAt.isValid() && item.remindAt > minimumDateTime
-            ? item.remindAt
-            : minimumDateTime;
-        m_dateTimeEdit->setCalendarPopup(true);
-        m_dateTimeEdit->setDisplayFormat(QStringLiteral("yyyy-MM-dd HH:mm"));
-        m_dateTimeEdit->setMinimumDateTime(minimumDateTime);
-        m_dateTimeEdit->setDateTime(selectedDateTime);
-
-        m_recurrenceComboBox->addItem(QStringLiteral("一次"), reminderRecurrenceTypeToString(ReminderRecurrenceType::None));
-        m_recurrenceComboBox->addItem(QStringLiteral("每天"), reminderRecurrenceTypeToString(ReminderRecurrenceType::Daily));
-        m_recurrenceComboBox->addItem(QStringLiteral("每周"), reminderRecurrenceTypeToString(ReminderRecurrenceType::Weekly));
-        m_recurrenceComboBox->addItem(QStringLiteral("每月"), reminderRecurrenceTypeToString(ReminderRecurrenceType::Monthly));
-        const int recurrenceIndex = m_recurrenceComboBox->findData(reminderRecurrenceTypeToString(item.recurrence.type));
-        m_recurrenceComboBox->setCurrentIndex(recurrenceIndex >= 0 ? recurrenceIndex : 0);
-
-        m_weekdayComboBox->addItem(QStringLiteral("周一"), 1);
-        m_weekdayComboBox->addItem(QStringLiteral("周二"), 2);
-        m_weekdayComboBox->addItem(QStringLiteral("周三"), 3);
-        m_weekdayComboBox->addItem(QStringLiteral("周四"), 4);
-        m_weekdayComboBox->addItem(QStringLiteral("周五"), 5);
-        m_weekdayComboBox->addItem(QStringLiteral("周六"), 6);
-        m_weekdayComboBox->addItem(QStringLiteral("周日"), 7);
-        const int weekday = item.recurrence.weekday >= 1 && item.recurrence.weekday <= 7
-            ? item.recurrence.weekday
-            : selectedDateTime.date().dayOfWeek();
-        const int weekdayIndex = m_weekdayComboBox->findData(weekday);
-        m_weekdayComboBox->setCurrentIndex(weekdayIndex >= 0 ? weekdayIndex : 0);
-
-        m_monthDaySpinBox->setRange(1, 31);
-        m_monthDaySpinBox->setValue(item.recurrence.monthDay >= 1 && item.recurrence.monthDay <= 31
-            ? item.recurrence.monthDay
-            : selectedDateTime.date().day());
-
-        auto *formLayout = new QFormLayout();
-        formLayout->setFieldGrowthPolicy(QFormLayout::ExpandingFieldsGrow);
-        formLayout->addRow(QStringLiteral("标题"), m_titleEdit);
-        formLayout->addRow(QStringLiteral("下一次时间"), m_dateTimeEdit);
-        formLayout->addRow(QStringLiteral("重复"), m_recurrenceComboBox);
-        formLayout->addRow(QStringLiteral("每周"), m_weekdayComboBox);
-        formLayout->addRow(QStringLiteral("每月日期"), m_monthDaySpinBox);
-
-        auto *buttonBox = new QDialogButtonBox(QDialogButtonBox::Ok | QDialogButtonBox::Cancel, this);
-        connect(buttonBox, &QDialogButtonBox::accepted, this, [this]() {
-            accept();
-        });
-        connect(buttonBox, &QDialogButtonBox::rejected, this, [this]() {
-            reject();
-        });
-        connect(m_recurrenceComboBox, &QComboBox::currentIndexChanged, this, [this]() {
-            updateRecurrenceControls();
-        });
-
-        auto *layout = new QVBoxLayout(this);
-        layout->addLayout(formLayout);
-        layout->addWidget(buttonBox);
-        updateRecurrenceControls();
-    }
-
-    QString title() const
-    {
-        return m_titleEdit->text().trimmed();
-    }
-
-    QDateTime remindAt() const
-    {
-        return m_dateTimeEdit->dateTime();
-    }
-
-    ReminderRecurrence recurrence() const
-    {
-        ReminderRecurrence recurrence;
-        recurrence.type = reminderRecurrenceTypeFromString(m_recurrenceComboBox->currentData().toString());
-        if (recurrence.type == ReminderRecurrenceType::None)
-        {
-            return {};
-        }
-
-        const QTime time = m_dateTimeEdit->dateTime().time();
-        recurrence.interval = 1;
-        recurrence.hour = time.hour();
-        recurrence.minute = time.minute();
-        if (recurrence.type == ReminderRecurrenceType::Weekly)
-        {
-            recurrence.weekday = m_weekdayComboBox->currentData().toInt();
-        }
-        else if (recurrence.type == ReminderRecurrenceType::Monthly)
-        {
-            recurrence.monthDay = m_monthDaySpinBox->value();
-        }
-
-        return recurrence;
-    }
-
-protected:
-    void accept() override
-    {
-        const ReminderRecurrenceType type = reminderRecurrenceTypeFromString(m_recurrenceComboBox->currentData().toString());
-        if (type == ReminderRecurrenceType::None && m_dateTimeEdit->dateTime() <= QDateTime::currentDateTime())
-        {
-            QMessageBox::warning(this, QStringLiteral("编辑提醒"), QStringLiteral("提醒时间必须晚于当前时间。"));
-            return;
-        }
-
-        QDialog::accept();
-    }
-
-private:
-    void updateRecurrenceControls()
-    {
-        const ReminderRecurrenceType type = reminderRecurrenceTypeFromString(m_recurrenceComboBox->currentData().toString());
-        m_weekdayComboBox->setEnabled(type == ReminderRecurrenceType::Weekly);
-        m_monthDaySpinBox->setEnabled(type == ReminderRecurrenceType::Monthly);
-    }
-
-    QLineEdit *m_titleEdit = nullptr;
-    QDateTimeEdit *m_dateTimeEdit = nullptr;
-    QComboBox *m_recurrenceComboBox = nullptr;
-    QComboBox *m_weekdayComboBox = nullptr;
-    QSpinBox *m_monthDaySpinBox = nullptr;
-};
 
 class LongTermMemoryEditDialog : public QDialog
 {
@@ -711,6 +411,17 @@ protected:
     {
         if (event != nullptr && event->type() == QEvent::Wheel)
         {
+            if (auto *combo = qobject_cast<QComboBox *>(watched); combo != nullptr && combo->isEditable())
+            {
+                event->ignore();
+                return true;
+            }
+            if (auto *editor = qobject_cast<QLineEdit *>(watched);
+                editor != nullptr && qobject_cast<QComboBox *>(editor->parentWidget()) != nullptr)
+            {
+                event->ignore();
+                return true;
+            }
             if (auto *widget = qobject_cast<QWidget *>(watched); widget != nullptr && !widget->hasFocus())
             {
                 event->ignore();
@@ -850,17 +561,9 @@ bool sameAppConfigForSettings(const AppConfig &left, const AppConfig &right)
         && left.enableGlobalShortcuts == right.enableGlobalShortcuts
         && left.toggleChatShortcut == right.toggleChatShortcut
         && left.captureScreenShortcut == right.captureScreenShortcut
+        && left.toggleVisibilityShortcut == right.toggleVisibilityShortcut
         && left.visionProviderMode == right.visionProviderMode
         && left.visionModelOverride == right.visionModelOverride;
-}
-
-bool sameWeatherConfigForSettings(const WeatherConfig &left, const WeatherConfig &right)
-{
-    return left.provider == right.provider
-        && left.defaultCityName == right.defaultCityName
-        && left.autoLocateWhenNoDefault == right.autoLocateWhenNoDefault
-        && left.language == right.language
-        && left.timeoutMs == right.timeoutMs;
 }
 
 bool sameWebConfigForSettings(const WebConfig &left, const WebConfig &right)
@@ -878,27 +581,30 @@ bool sameWebConfigForSettings(const WebConfig &left, const WebConfig &right)
 SettingsDialog::SettingsDialog(
     const AIConfigStore &configStore,
     const AppConfig &appConfig,
-    const WeatherConfig &weatherConfig,
     const WebConfig &webConfig,
     const QVector<ChatMessage> &conversationHistory,
-    const QVector<ReminderItem> &reminders,
     const QVector<LongTermMemoryItem> &longTermMemories,
     std::function<bool()> aiTestBlocked,
     std::function<void()> clearConversationHistoryCallback,
-    std::function<bool(const QString &, QString *)> cancelReminderCallback,
-    std::function<bool(const QString &, const QString &, const QDateTime &, const ReminderRecurrence &, ReminderItem *, QString *)> updateReminderCallback,
-    std::function<bool(QString *)> clearFinishedRemindersCallback,
     std::function<void(const QString &, double)> playReminderSoundCallback,
     LongTermMemoryCallbacks longTermMemoryCallbacks,
     std::function<void(const QString &)> characterPersonaChangedCallback,
     QWidget *parent)
     : QDialog(parent)
     , m_providerComboBox(new QComboBox(this))
+    , m_addCustomProviderButton(new QPushButton(QStringLiteral("+ 新增"), this))
+    , m_renameCustomProviderButton(new QPushButton(QStringLiteral("重命名"), this))
+    , m_deleteCustomProviderButton(new QPushButton(QStringLiteral("删除"), this))
     , m_protocolRowLabel(new QLabel(QStringLiteral("接口协议"), this))
     , m_protocolComboBox(new QComboBox(this))
     , m_baseUrlEdit(new QLineEdit(this))
     , m_apiKeyEdit(new QLineEdit(this))
-    , m_modelEdit(new QLineEdit(this))
+    , m_modelComboBox(new QComboBox(this))
+    , m_modelCompleter(new QCompleter(this))
+    , m_modelCompleterModel(new QStringListModel(this))
+    , m_toggleFavoriteModelButton(new QPushButton(QStringLiteral("☆ 收藏"), this))
+    , m_fetchModelsButton(new QPushButton(QStringLiteral("获取 / 选择模型..."), this))
+    , m_favoriteModelsHintLabel(new QLabel(this))
     , m_pathEdit(new QLineEdit(this))
     , m_timeoutSpinBox(new QSpinBox(this))
     , m_temperatureSpinBox(new QDoubleSpinBox(this))
@@ -939,11 +645,6 @@ SettingsDialog::SettingsDialog(
     , m_removeMemoryButton(new QPushButton(QStringLiteral("删除选中"), this))
     , m_clearMemoriesButton(new QPushButton(QStringLiteral("清空全部"), this))
     , m_memoryStatusLabel(new QLabel(this))
-    , m_weatherProviderComboBox(new QComboBox(this))
-    , m_weatherDefaultCityEdit(new QLineEdit(this))
-    , m_weatherAutoLocateCheckBox(new QCheckBox(QStringLiteral("无默认城市时根据公网 IP 判断城市"), this))
-    , m_testWeatherDefaultCityButton(new QPushButton(QStringLiteral("测试默认城市"), this))
-    , m_weatherStatusLabel(new QLabel(this))
     , m_webCapabilityStatusLabel(new QLabel(this))
     , m_webEnabledCheckBox(new QCheckBox(QStringLiteral("启用联网模式"), this))
     , m_webRememberToggleCheckBox(new QCheckBox(QStringLiteral("记住输入框联网开关状态"), this))
@@ -955,7 +656,8 @@ SettingsDialog::SettingsDialog(
     , m_testWebButton(new QPushButton(QStringLiteral("测试联网模式"), this))
     , m_webStatusLabel(new QLabel(this))
     , m_characterComboBox(new QComboBox(this))
-    , m_importCharacterButton(new QPushButton(QStringLiteral("导入角色文件夹"), this))
+    , m_importCharacterZipButton(new QPushButton(QStringLiteral("导入角色包 (.zip)"), this))
+    , m_importCharacterButton(new QPushButton(QStringLiteral("导入文件夹"), this))
     , m_deleteCharacterButton(new QPushButton(QStringLiteral("删除角色"), this))
     , m_exportCharacterButton(new QPushButton(QStringLiteral("导出角色"), this))
     , m_openUserCharacterDirButton(new QPushButton(QStringLiteral("打开用户角色目录"), this))
@@ -976,13 +678,16 @@ SettingsDialog::SettingsDialog(
     , m_pinAgentStatusBarCheckBox(new QCheckBox(QStringLiteral("常驻显示已接入的 Agent 胶囊（空闲时也可双击唤起客户端）"), this))
     , m_agentBubbleNotifyLevelComboBox(new QComboBox(this))
     , m_agentAlertSoundEnabledCheckBox(new QCheckBox(QStringLiteral("待确认或异常时播放提示音（默认关闭，不发重复托盘通知）"), this))
-    , m_enableGlobalShortcutsCheckBox(new QCheckBox(QStringLiteral("启用全局快捷键（Windows 桌面全局呼出与识屏）"), this))
+    , m_enableGlobalShortcutsCheckBox(new QCheckBox(QStringLiteral("启用全局快捷键（Windows 桌面全局呼出、识屏与一键隐藏）"), this))
     , m_toggleChatShortcutEdit(new QKeySequenceEdit(this))
     , m_clearToggleChatShortcutButton(new QPushButton(QStringLiteral("清空"), this))
     , m_resetToggleChatShortcutButton(new QPushButton(QStringLiteral("默认 Alt+Q"), this))
     , m_captureScreenShortcutEdit(new QKeySequenceEdit(this))
     , m_clearCaptureShortcutButton(new QPushButton(QStringLiteral("清空"), this))
     , m_resetCaptureShortcutButton(new QPushButton(QStringLiteral("默认 Alt+S"), this))
+    , m_toggleVisibilityShortcutEdit(new QKeySequenceEdit(this))
+    , m_clearToggleVisibilityShortcutButton(new QPushButton(QStringLiteral("清空"), this))
+    , m_resetToggleVisibilityShortcutButton(new QPushButton(QStringLiteral("默认 Alt+H"), this))
     , m_shortcutStatusHintLabel(new QLabel(this))
     , m_visionProviderModeComboBox(new QComboBox(this))
     , m_visionModelOverrideEdit(new QLineEdit(this))
@@ -1002,14 +707,9 @@ SettingsDialog::SettingsDialog(
     , m_openDshTemplatesButton(new QPushButton(QStringLiteral("打开模板目录"), this))
     , m_refreshAgentHookButton(new QPushButton(QStringLiteral("刷新状态"), this))
     , m_testAgentBridgeButton(new QPushButton(QStringLiteral("测试联动"), this))
+    , m_cleanupExternalMountsButton(new QPushButton(QStringLiteral("一键清理外部挂载与自启"), this))
     , m_agentHookActionStatusLabel(new QLabel(this))
-    , m_reminderStatusFilterComboBox(new QComboBox(this))
-    , m_reminderListWidget(new QListWidget(this))
-    , m_cancelReminderButton(new QPushButton(QStringLiteral("取消选中提醒"), this))
-    , m_editReminderButton(new QPushButton(QStringLiteral("编辑选中提醒"), this))
-    , m_clearFinishedRemindersButton(new QPushButton(QStringLiteral("清理20天前历史"), this))
-    , m_reminderStatusLabel(new QLabel(this))
-    , m_reminderSoundEnabledCheckBox(new QCheckBox(QStringLiteral("启用提醒音效"), this))
+    , m_reminderSoundEnabledCheckBox(new QCheckBox(QStringLiteral("启用通知提示音（需在上方开启 Agent 待确认/异常提示音）"), this))
     , m_reminderSoundVolumeSpinBox(new QSpinBox(this))
     , m_reminderSoundComboBox(new QComboBox(this))
     , m_importReminderSoundButton(new QPushButton(QStringLiteral("导入音效"), this))
@@ -1018,47 +718,65 @@ SettingsDialog::SettingsDialog(
     , m_reminderSoundStatusLabel(new QLabel(this))
     , m_configStore(configStore)
     , m_appConfig(appConfig)
-    , m_weatherConfig(weatherConfig)
     , m_webConfig(webConfig)
     , m_conversationHistory(conversationHistory)
-    , m_reminders(reminders)
     , m_longTermMemories(longTermMemories)
     , m_aiTestBlocked(std::move(aiTestBlocked))
     , m_clearConversationHistory(std::move(clearConversationHistoryCallback))
-    , m_cancelReminder(std::move(cancelReminderCallback))
-    , m_updateReminder(std::move(updateReminderCallback))
-    , m_clearFinishedReminders(std::move(clearFinishedRemindersCallback))
     , m_playReminderSound(std::move(playReminderSoundCallback))
     , m_longTermMemoryCallbacks(std::move(longTermMemoryCallbacks))
     , m_characterPersonaChanged(std::move(characterPersonaChangedCallback))
+    , m_modelFetcher(std::make_unique<AIModelListFetcher>())
     , m_webTestManager(std::make_unique<WebChatManager>())
-    , m_weatherTestManager(std::make_unique<WeatherManager>())
 {
     setWindowTitle(QStringLiteral("设置"));
     setModal(true);
     setMinimumSize(640, 420);
     resize(760, 520);
 
-    initializeProviderWebModes(m_webConfig, m_configStore);
-
-    const QList<QPair<QString, QString>> providers = {
-        {QStringLiteral("openai"), QStringLiteral("OpenAI")},
-        {QStringLiteral("google"), QStringLiteral("Google")},
-        {QStringLiteral("deepseek"), QStringLiteral("DeepSeek")},
-        {QStringLiteral("custom"), QStringLiteral("Custom")},
-    };
-
-    for (const auto &provider : providers)
+    for (const QString &customId : orderedCustomAIProviderIds(m_configStore))
     {
-        m_providerComboBox->addItem(provider.second, provider.first);
+        if (!m_configStore.providers.contains(customId))
+        {
+            m_configStore.providers.insert(customId, defaultAIConfigForProvider(customId));
+        }
     }
 
+    initializeProviderWebModes(m_webConfig, m_configStore);
+
+    m_addCustomProviderButton->setToolTip(QStringLiteral("新增一个独立自定义服务商槽位（适合多中转站/Ollama 并存切换）"));
+    m_renameCustomProviderButton->setToolTip(QStringLiteral("为当前选中的自定义服务商设置备注名称"));
+    m_deleteCustomProviderButton->setToolTip(QStringLiteral("删除当前自定义服务商槽位（至少保留 1 个）"));
+
+    m_modelComboBox->setObjectName(QStringLiteral("ModelComboBox"));
+    m_modelComboBox->setEditable(true);
+    m_modelComboBox->setInsertPolicy(QComboBox::NoInsert);
+    m_modelComboBox->setMaxVisibleItems(12);
+    m_modelComboBox->setSizeAdjustPolicy(QComboBox::AdjustToMinimumContentsLengthWithIcon);
+    m_modelCompleter->setModel(m_modelCompleterModel);
+    m_modelCompleter->setCaseSensitivity(Qt::CaseInsensitive);
+    m_modelCompleter->setFilterMode(Qt::MatchContains);
+    m_modelCompleter->setCompletionMode(QCompleter::PopupCompletion);
+    m_modelComboBox->setCompleter(m_modelCompleter);
+    if (QLineEdit *modelLineEdit = m_modelComboBox->lineEdit())
+    {
+        modelLineEdit->setPlaceholderText(QStringLiteral("可手动输入模型 ID；已收藏模型可点右侧箭头下拉快选"));
+    }
+    m_toggleFavoriteModelButton->setToolTip(QStringLiteral("将当前 Model 收藏为常用模型（同步显示在设置页下拉与桌宠右键菜单）"));
+    m_fetchModelsButton->setToolTip(QStringLiteral("从当前服务商拉取可用模型列表，支持关键字检索与多选收藏"));
+    m_favoriteModelsHintLabel->setObjectName(QStringLiteral("HintLabel"));
+    m_favoriteModelsHintLabel->setWordWrap(true);
+
     m_protocolComboBox->addItem(QStringLiteral("OpenAI Compatible"), QStringLiteral("openai-compatible"));
+    m_protocolComboBox->addItem(QStringLiteral("Anthropic Messages 原生"), QStringLiteral("anthropic-messages"));
     m_protocolComboBox->addItem(QStringLiteral("Google Gemini 原生"), QStringLiteral("google-generative-language"));
 
-    const QString activeProvider = normalizedProviderName(m_configStore.activeProvider);
-    const int providerIndex = m_providerComboBox->findData(activeProvider);
-    m_providerComboBox->setCurrentIndex(providerIndex >= 0 ? providerIndex : m_providerComboBox->findData(QStringLiteral("custom")));
+    QString activeProvider = normalizedProviderName(m_configStore.activeProvider);
+    if (isCustomAIProviderId(activeProvider) && !m_configStore.providers.contains(activeProvider))
+    {
+        activeProvider = orderedCustomAIProviderIds(m_configStore).first();
+    }
+    rebuildProviderComboBoxes(activeProvider);
 
     m_apiKeyEdit->setEchoMode(QLineEdit::Password);
 
@@ -1112,16 +830,16 @@ SettingsDialog::SettingsDialog(
         QKeySequence::fromString(m_appConfig.toggleChatShortcut, QKeySequence::PortableText));
     m_captureScreenShortcutEdit->setKeySequence(
         QKeySequence::fromString(m_appConfig.captureScreenShortcut, QKeySequence::PortableText));
+    m_toggleVisibilityShortcutEdit->setKeySequence(
+        QKeySequence::fromString(m_appConfig.toggleVisibilityShortcut, QKeySequence::PortableText));
     m_shortcutStatusHintLabel->setObjectName(QStringLiteral("HintLabel"));
     m_shortcutStatusHintLabel->setWordWrap(true);
 
-    m_visionProviderModeComboBox->addItem(QStringLiteral("跟随当前主 AI 配置（默认，需当前模型支持多模态）"), QStringLiteral("follow"));
-    m_visionProviderModeComboBox->addItem(QStringLiteral("使用已配置的 OpenAI 分组"), QStringLiteral("openai"));
-    m_visionProviderModeComboBox->addItem(QStringLiteral("使用已配置的 Google 分组"), QStringLiteral("google"));
-    m_visionProviderModeComboBox->addItem(QStringLiteral("使用已配置的 DeepSeek 分组"), QStringLiteral("deepseek"));
-    m_visionProviderModeComboBox->addItem(QStringLiteral("使用已配置的 Custom 分组"), QStringLiteral("custom"));
-    const int visionProviderIdx = m_visionProviderModeComboBox->findData(
-        m_appConfig.visionProviderMode.trimmed().toLower());
+    const QString initialVisionMode = m_appConfig.visionProviderMode.trimmed().toLower();
+    const QString normalizedVisionMode = (initialVisionMode.isEmpty() || initialVisionMode == QStringLiteral("follow"))
+        ? QStringLiteral("follow")
+        : normalizedProviderName(initialVisionMode);
+    const int visionProviderIdx = m_visionProviderModeComboBox->findData(normalizedVisionMode);
     m_visionProviderModeComboBox->setCurrentIndex(visionProviderIdx >= 0 ? visionProviderIdx : 0);
     m_visionModelOverrideEdit->setText(m_appConfig.visionModelOverride.trimmed());
     m_visionModelOverrideEdit->setPlaceholderText(
@@ -1186,11 +904,24 @@ SettingsDialog::SettingsDialog(
     aiFormLayout->setFormAlignment(Qt::AlignTop);
     aiFormLayout->setHorizontalSpacing(18);
     aiFormLayout->setVerticalSpacing(12);
-    aiFormLayout->addRow(QStringLiteral("服务商"), m_providerComboBox);
+    auto *providerRowLayout = new QHBoxLayout();
+    providerRowLayout->setSpacing(6);
+    providerRowLayout->addWidget(m_providerComboBox, 1);
+    providerRowLayout->addWidget(m_addCustomProviderButton);
+    providerRowLayout->addWidget(m_renameCustomProviderButton);
+    providerRowLayout->addWidget(m_deleteCustomProviderButton);
+    auto *modelRowLayout = new QHBoxLayout();
+    modelRowLayout->setSpacing(6);
+    modelRowLayout->addWidget(m_modelComboBox, 1);
+    modelRowLayout->addWidget(m_toggleFavoriteModelButton);
+    modelRowLayout->addWidget(m_fetchModelsButton);
+
+    aiFormLayout->addRow(QStringLiteral("服务商"), providerRowLayout);
     aiFormLayout->addRow(m_protocolRowLabel, m_protocolComboBox);
     aiFormLayout->addRow(QStringLiteral("Base URL"), m_baseUrlEdit);
     aiFormLayout->addRow(QStringLiteral("API Key"), m_apiKeyEdit);
-    aiFormLayout->addRow(QStringLiteral("Model"), m_modelEdit);
+    aiFormLayout->addRow(QStringLiteral("Model"), modelRowLayout);
+    aiFormLayout->addRow(QString(), m_favoriteModelsHintLabel);
     aiFormLayout->addRow(QStringLiteral("Path"), m_pathEdit);
     aiFormLayout->addRow(QStringLiteral("Timeout"), m_timeoutSpinBox);
     aiFormLayout->addRow(QStringLiteral("Temperature"), m_temperatureSpinBox);
@@ -1263,6 +994,30 @@ SettingsDialog::SettingsDialog(
     agentBridgeFormLayout->addRow(QStringLiteral("气泡播报策略"), m_agentBubbleNotifyLevelComboBox);
     agentBridgeFormLayout->addRow(QString(), m_agentAlertSoundEnabledCheckBox);
 
+    m_reminderSoundStatusLabel->setObjectName(QStringLiteral("HintLabel"));
+    m_reminderSoundStatusLabel->setWordWrap(true);
+    m_reminderSoundEnabledCheckBox->setChecked(m_appConfig.reminderSoundEnabled);
+    m_reminderSoundVolumeSpinBox->setRange(0, 100);
+    m_reminderSoundVolumeSpinBox->setSingleStep(5);
+    m_reminderSoundVolumeSpinBox->setSuffix(QStringLiteral("%"));
+    m_reminderSoundVolumeSpinBox->setValue(qRound(qBound(0.0, m_appConfig.reminderSoundVolume, 1.0) * 100.0));
+    reloadReminderSoundList(m_appConfig.reminderSoundId);
+
+    auto *soundFormLayout = new QFormLayout();
+    soundFormLayout->setFieldGrowthPolicy(QFormLayout::ExpandingFieldsGrow);
+    soundFormLayout->setLabelAlignment(Qt::AlignRight);
+    soundFormLayout->setHorizontalSpacing(18);
+    soundFormLayout->setVerticalSpacing(10);
+    soundFormLayout->addRow(QString(), m_reminderSoundEnabledCheckBox);
+    soundFormLayout->addRow(QStringLiteral("当前音效"), m_reminderSoundComboBox);
+    soundFormLayout->addRow(QStringLiteral("提示音量"), m_reminderSoundVolumeSpinBox);
+
+    auto *soundActionLayout = new QHBoxLayout();
+    soundActionLayout->addWidget(m_importReminderSoundButton);
+    soundActionLayout->addWidget(m_deleteReminderSoundButton);
+    soundActionLayout->addWidget(m_testReminderSoundButton);
+    soundActionLayout->addWidget(m_reminderSoundStatusLabel, 1);
+
     auto *agentHookCard = new QFrame(this);
     agentHookCard->setObjectName(QStringLiteral("AgentHookCard"));
     auto *agentHookCardLayout = new QVBoxLayout(agentHookCard);
@@ -1305,20 +1060,34 @@ SettingsDialog::SettingsDialog(
     agentHookActionLayout->addWidget(m_openDshTemplatesButton);
     agentHookActionLayout->addWidget(m_agentHookActionStatusLabel, 1);
 
+    m_cleanupExternalMountsButton->setToolTip(
+        QStringLiteral("安全解除 Codex / Antigravity / DSH 外部挂载（保留 .bak 备份与既有配置）并关闭 Windows 开机自启，方便移动或清理便携目录"));
+
+    auto *agentHookCleanupLayout = new QHBoxLayout();
+    agentHookCleanupLayout->setSpacing(8);
+    agentHookCleanupLayout->addWidget(m_cleanupExternalMountsButton);
+    auto *agentHookCleanupHint = new QLabel(
+        QStringLiteral("移动便携目录或直接删除前，可一键卸载已写入的外部 Hook 并移除开机自启。"),
+        agentHookCard);
+    agentHookCleanupHint->setObjectName(QStringLiteral("HintLabel"));
+    agentHookCleanupHint->setWordWrap(true);
+    agentHookCleanupLayout->addWidget(agentHookCleanupHint, 1);
+
     agentHookCardLayout->addWidget(agentHookCardTitle);
     agentHookCardLayout->addLayout(codexRowLayout);
     agentHookCardLayout->addLayout(agyRowLayout);
     agentHookCardLayout->addLayout(dshRowLayout);
     agentHookCardLayout->addLayout(agentHookActionLayout);
+    agentHookCardLayout->addLayout(agentHookCleanupLayout);
 
     auto *visionDivider = new QFrame(this);
     visionDivider->setFrameShape(QFrame::HLine);
     visionDivider->setFrameShadow(QFrame::Sunken);
 
-    auto *visionTitleLabel = new QLabel(QStringLiteral("全局呼出与桌面识屏"), this);
+    auto *visionTitleLabel = new QLabel(QStringLiteral("全局快捷键与桌面识屏"), this);
     visionTitleLabel->setStyleSheet(QStringLiteral("font-weight: 600;"));
     auto *visionHintLabel = new QLabel(
-        QStringLiteral("支持全局快捷键呼出输入框、框选识屏、粘贴剪贴板图片或直接拖图到桌宠身上提问。默认跟随当前主 AI 配置；若主聊天模型不支持识图，可在下方选用已在「AI 配置」中配好密钥的服务商及其多模态（视觉）模型。"),
+        QStringLiteral("支持全局快捷键一键隐藏/显示桌宠、呼出输入框、框选识屏、粘贴剪贴板图片或直接拖图到桌宠身上提问。识屏默认跟随当前主 AI 配置；若主聊天模型不支持识图，可在下方选用已在「AI 配置」中配好密钥的服务商及其多模态（视觉）模型。"),
         this);
     visionHintLabel->setObjectName(QStringLiteral("HintLabel"));
     visionHintLabel->setWordWrap(true);
@@ -1335,6 +1104,12 @@ SettingsDialog::SettingsDialog(
     captureShortcutRowLayout->addWidget(m_clearCaptureShortcutButton);
     captureShortcutRowLayout->addWidget(m_resetCaptureShortcutButton);
 
+    auto *visibilityShortcutRowLayout = new QHBoxLayout();
+    visibilityShortcutRowLayout->setSpacing(6);
+    visibilityShortcutRowLayout->addWidget(m_toggleVisibilityShortcutEdit, 1);
+    visibilityShortcutRowLayout->addWidget(m_clearToggleVisibilityShortcutButton);
+    visibilityShortcutRowLayout->addWidget(m_resetToggleVisibilityShortcutButton);
+
     auto *chatInputPositionRowLayout = new QHBoxLayout();
     chatInputPositionRowLayout->setSpacing(8);
     chatInputPositionRowLayout->addWidget(m_resetChatInputPositionButton);
@@ -1348,6 +1123,7 @@ SettingsDialog::SettingsDialog(
     visionFormLayout->addRow(QString(), m_enableGlobalShortcutsCheckBox);
     visionFormLayout->addRow(QStringLiteral("呼出/收起对话"), toggleShortcutRowLayout);
     visionFormLayout->addRow(QStringLiteral("区域框选识屏"), captureShortcutRowLayout);
+    visionFormLayout->addRow(QStringLiteral("隐藏/显示桌宠"), visibilityShortcutRowLayout);
     visionFormLayout->addRow(QString(), m_shortcutStatusHintLabel);
     visionFormLayout->addRow(QStringLiteral("识屏服务商"), m_visionProviderModeComboBox);
     visionFormLayout->addRow(QStringLiteral("识屏模型覆盖"), m_visionModelOverrideEdit);
@@ -1366,6 +1142,8 @@ SettingsDialog::SettingsDialog(
     appPageLayout->addWidget(agentBridgeTitleLabel);
     appPageLayout->addWidget(agentBridgeHintLabel);
     appPageLayout->addLayout(agentBridgeFormLayout);
+    appPageLayout->addLayout(soundFormLayout);
+    appPageLayout->addLayout(soundActionLayout);
     appPageLayout->addWidget(agentHookCard);
     appPageLayout->addStretch();
 
@@ -1514,58 +1292,6 @@ SettingsDialog::SettingsDialog(
     memoryPage->setLayout(memoryPageLayout);
     reloadLongTermMemoryList();
 
-    m_weatherProviderComboBox->addItem(
-        QStringLiteral("自动（Open-Meteo 优先，超时切换备用）"),
-        QStringLiteral("open-meteo"));
-    m_weatherProviderComboBox->addItem(
-        QStringLiteral("wttr.in 优先（超时自动切换备用）"),
-        QStringLiteral("wttr"));
-    m_weatherProviderComboBox->addItem(
-        QStringLiteral("MET Norway 优先（超时自动切换备用）"),
-        QStringLiteral("met-no"));
-    const QString normalizedWeatherProvider = WeatherProviderCodec::normalizedProviderSetting(m_weatherConfig.provider);
-    const int weatherProviderIndex = m_weatherProviderComboBox->findData(normalizedWeatherProvider);
-    m_weatherProviderComboBox->setCurrentIndex(weatherProviderIndex >= 0 ? weatherProviderIndex : 0);
-
-    m_weatherStatusLabel->setObjectName(QStringLiteral("HintLabel"));
-    m_weatherStatusLabel->setWordWrap(true);
-    m_weatherStatusLabel->setText(QStringLiteral("天气支持 Open-Meteo / wttr.in / MET Norway 与多源地理编码自动切换及定位缓存；建议填写市级城市名。没有默认城市时，可按公网 IP 判断城市；回复会明确说明城市来源。"));
-    m_weatherDefaultCityEdit->setText(m_weatherConfig.defaultCityName);
-    m_weatherDefaultCityEdit->setPlaceholderText(QStringLiteral("例如：西安 / 北京 / New York；区县乡镇不保证精确"));
-    m_weatherAutoLocateCheckBox->setChecked(m_weatherConfig.autoLocateWhenNoDefault);
-
-    auto *weatherTitleLabel = new QLabel(QStringLiteral("天气"), this);
-    weatherTitleLabel->setObjectName(QStringLiteral("PageTitle"));
-    auto *weatherHintLabel = new QLabel(QStringLiteral("天气查询内置多免 Key 数据源与地理编码缓存（Open-Meteo / Nominatim / Photon / wttr.in / MET Norway），单源超时或失败会自动切换备用源。默认城市为空时，可通过公网 IP 定位推断城市。"), this);
-    weatherHintLabel->setObjectName(QStringLiteral("HintLabel"));
-    weatherHintLabel->setWordWrap(true);
-
-    auto *weatherFormLayout = new QFormLayout();
-    weatherFormLayout->setFieldGrowthPolicy(QFormLayout::ExpandingFieldsGrow);
-    weatherFormLayout->setLabelAlignment(Qt::AlignRight);
-    weatherFormLayout->setFormAlignment(Qt::AlignTop);
-    weatherFormLayout->setHorizontalSpacing(18);
-    weatherFormLayout->setVerticalSpacing(10);
-    weatherFormLayout->addRow(QStringLiteral("首选天气源"), m_weatherProviderComboBox);
-    weatherFormLayout->addRow(QStringLiteral("默认城市（建议市级）"), m_weatherDefaultCityEdit);
-    weatherFormLayout->addRow(QString(), m_weatherAutoLocateCheckBox);
-
-    auto *weatherActionLayout = new QHBoxLayout();
-    weatherActionLayout->addWidget(m_testWeatherDefaultCityButton);
-    weatherActionLayout->addWidget(m_weatherStatusLabel, 1);
-
-    auto *weatherPageLayout = new QVBoxLayout();
-    weatherPageLayout->setContentsMargins(20, 18, 20, 18);
-    weatherPageLayout->setSpacing(12);
-    weatherPageLayout->addWidget(weatherTitleLabel);
-    weatherPageLayout->addWidget(weatherHintLabel);
-    weatherPageLayout->addLayout(weatherFormLayout);
-    weatherPageLayout->addLayout(weatherActionLayout);
-    weatherPageLayout->addStretch();
-
-    auto *weatherPage = new QWidget(this);
-    weatherPage->setLayout(weatherPageLayout);
-
     m_webCapabilityStatusLabel->setObjectName(QStringLiteral("HintLabel"));
     m_webCapabilityStatusLabel->setWordWrap(true);
     m_webStatusLabel->setObjectName(QStringLiteral("HintLabel"));
@@ -1575,6 +1301,7 @@ SettingsDialog::SettingsDialog(
     m_webRememberToggleCheckBox->setChecked(m_webConfig.rememberLastToggle);
     m_webDefaultOnCheckBox->setChecked(m_webConfig.defaultToggleOn);
     m_webProviderModeComboBox->addItem(QStringLiteral("自动（官方及主流兼容接口自动识别）"), QStringLiteral("auto"));
+    m_webProviderModeComboBox->addItem(QStringLiteral("Anthropic 原生联网（web_search）"), QStringLiteral("anthropic-web-search"));
     m_webProviderModeComboBox->addItem(QStringLiteral("OpenAI Responses（/v1/responses + web_search）"), QStringLiteral("openai-responses"));
     m_webProviderModeComboBox->addItem(QStringLiteral("OpenAI Chat 兼容（/chat/completions + web_search_options）"), QStringLiteral("openai-chat-search"));
     m_webProviderModeComboBox->addItem(QStringLiteral("Gemini 原生联网（google_search）"), QStringLiteral("gemini-grounding"));
@@ -1591,7 +1318,7 @@ SettingsDialog::SettingsDialog(
     auto *webHintLabel = new QLabel(QStringLiteral("日常使用只需在聊天输入框勾选“联网”开关。每个 AI 服务商分组各自独立保存“Provider 模式”，切换服务商或跨服务商识屏时会自动切换对应联网配置。"), this);
     webHintLabel->setObjectName(QStringLiteral("HintLabel"));
     webHintLabel->setWordWrap(true);
-    auto *webGlobalHintLabel = new QLabel(QStringLiteral("说明：官方接口（OpenAI / DeepSeek / Google）及阿里百炼兼容地址保持“自动”即可直接使用原生联网；使用第三方中转站时，请为对应分组手动选择协议，并点击下方“测试联网模式”校验是否真正触发服务端搜索（识别静默忽略搜索参数的“假联网”）。"), this);
+    auto *webGlobalHintLabel = new QLabel(QStringLiteral("说明：官方接口（Anthropic Claude / OpenAI / DeepSeek / Google）及阿里百炼兼容地址保持“自动”即可直接使用原生联网；使用第三方中转站或 GLM / Grok 等自定义地址时，请在对应分组按实际透传协议手动选择并点击“测试联网模式”校验。"), this);
     webGlobalHintLabel->setObjectName(QStringLiteral("HintLabel"));
     webGlobalHintLabel->setWordWrap(true);
 
@@ -1626,77 +1353,6 @@ SettingsDialog::SettingsDialog(
     auto *webPage = new QWidget(this);
     webPage->setLayout(webPageLayout);
 
-
-    m_reminderStatusLabel->setObjectName(QStringLiteral("HintLabel"));
-    m_reminderStatusLabel->setWordWrap(true);
-    m_reminderSoundStatusLabel->setObjectName(QStringLiteral("HintLabel"));
-    m_reminderSoundStatusLabel->setWordWrap(true);
-
-    m_reminderStatusFilterComboBox->addItem(QStringLiteral("待提醒"), QStringLiteral("pending"));
-    m_reminderStatusFilterComboBox->addItem(QStringLiteral("已触发"), QStringLiteral("triggered"));
-    m_reminderStatusFilterComboBox->addItem(QStringLiteral("已取消"), QStringLiteral("canceled"));
-    m_reminderStatusFilterComboBox->addItem(QStringLiteral("全部"), QStringLiteral("all"));
-    m_reminderListWidget->setObjectName(QStringLiteral("ReminderList"));
-    m_reminderListWidget->setFrameShape(QFrame::NoFrame);
-    m_reminderListWidget->setMinimumHeight(140);
-    m_reminderListWidget->setSelectionMode(QAbstractItemView::SingleSelection);
-    m_reminderSoundEnabledCheckBox->setChecked(m_appConfig.reminderSoundEnabled);
-    m_reminderSoundVolumeSpinBox->setRange(0, 100);
-    m_reminderSoundVolumeSpinBox->setSingleStep(5);
-    m_reminderSoundVolumeSpinBox->setSuffix(QStringLiteral("%"));
-    m_reminderSoundVolumeSpinBox->setValue(qRound(qBound(0.0, m_appConfig.reminderSoundVolume, 1.0) * 100.0));
-    reloadReminderList();
-    reloadReminderSoundList(m_appConfig.reminderSoundId);
-
-    auto *reminderTitleLabel = new QLabel(QStringLiteral("提醒"), this);
-    reminderTitleLabel->setObjectName(QStringLiteral("PageTitle"));
-    auto *reminderHintLabel = new QLabel(QStringLiteral("这里显示通过聊天创建的提醒，重复提醒会展示下一次触发时间。内置提醒音效不可删除，导入音效仅支持 PCM wav。"), this);
-    reminderHintLabel->setObjectName(QStringLiteral("HintLabel"));
-    reminderHintLabel->setWordWrap(true);
-
-    auto *reminderListLayout = new QVBoxLayout();
-    reminderListLayout->setSpacing(8);
-    auto *reminderFilterLayout = new QHBoxLayout();
-    reminderFilterLayout->addWidget(new QLabel(QStringLiteral("状态"), this));
-    reminderFilterLayout->addWidget(m_reminderStatusFilterComboBox);
-    reminderFilterLayout->addStretch();
-    reminderListLayout->addLayout(reminderFilterLayout);
-    reminderListLayout->addWidget(m_reminderListWidget);
-    auto *reminderActionLayout = new QHBoxLayout();
-    reminderActionLayout->addWidget(m_cancelReminderButton);
-    reminderActionLayout->addWidget(m_editReminderButton);
-    reminderActionLayout->addWidget(m_clearFinishedRemindersButton);
-    reminderActionLayout->addWidget(m_reminderStatusLabel, 1);
-    reminderListLayout->addLayout(reminderActionLayout);
-
-    auto *reminderSoundFormLayout = new QFormLayout();
-    reminderSoundFormLayout->setFieldGrowthPolicy(QFormLayout::ExpandingFieldsGrow);
-    reminderSoundFormLayout->setLabelAlignment(Qt::AlignRight);
-    reminderSoundFormLayout->setHorizontalSpacing(18);
-    reminderSoundFormLayout->setVerticalSpacing(10);
-    reminderSoundFormLayout->addRow(QString(), m_reminderSoundEnabledCheckBox);
-    reminderSoundFormLayout->addRow(QStringLiteral("当前音效"), m_reminderSoundComboBox);
-    reminderSoundFormLayout->addRow(QStringLiteral("音量"), m_reminderSoundVolumeSpinBox);
-
-    auto *reminderSoundActionLayout = new QHBoxLayout();
-    reminderSoundActionLayout->addWidget(m_importReminderSoundButton);
-    reminderSoundActionLayout->addWidget(m_deleteReminderSoundButton);
-    reminderSoundActionLayout->addWidget(m_testReminderSoundButton);
-    reminderSoundActionLayout->addWidget(m_reminderSoundStatusLabel, 1);
-
-    auto *reminderPageLayout = new QVBoxLayout();
-    reminderPageLayout->setContentsMargins(20, 18, 20, 18);
-    reminderPageLayout->setSpacing(12);
-    reminderPageLayout->addWidget(reminderTitleLabel);
-    reminderPageLayout->addWidget(reminderHintLabel);
-    reminderPageLayout->addLayout(reminderListLayout);
-    reminderPageLayout->addLayout(reminderSoundFormLayout);
-    reminderPageLayout->addLayout(reminderSoundActionLayout);
-    reminderPageLayout->addStretch();
-
-    auto *reminderPage = new QWidget(this);
-    reminderPage->setLayout(reminderPageLayout);
-
     m_characterStatusLabel->setObjectName(QStringLiteral("HintLabel"));
     m_characterStatusLabel->setWordWrap(true);
     {
@@ -1706,9 +1362,13 @@ SettingsDialog::SettingsDialog(
 
     auto *characterTitleLabel = new QLabel(QStringLiteral("角色"), this);
     characterTitleLabel->setObjectName(QStringLiteral("PageTitle"));
-    auto *characterHintLabel = new QLabel(QStringLiteral("支持导入本地角色文件夹。导入前会先验证角色包，验证失败不会复制或覆盖任何文件。"), this);
+    auto *characterHintLabel = new QLabel(
+        QStringLiteral("支持直接导入 .zip 角色压缩包或本地角色文件夹（自动剥离单层套壳外目录；也可直接将角色 .zip 拖到桌宠身上导入）。导入前会先安全校验，验证失败不会复制或覆盖任何文件。"),
+        this);
     characterHintLabel->setObjectName(QStringLiteral("HintLabel"));
     characterHintLabel->setWordWrap(true);
+    m_characterStatusLabel->setObjectName(QStringLiteral("HintLabel"));
+    m_characterStatusLabel->setWordWrap(true);
 
     auto *characterFormLayout = new QFormLayout();
     characterFormLayout->setFieldGrowthPolicy(QFormLayout::ExpandingFieldsGrow);
@@ -1718,11 +1378,15 @@ SettingsDialog::SettingsDialog(
     characterFormLayout->addRow(QStringLiteral("当前角色"), m_characterComboBox);
 
     auto *characterActionLayout = new QHBoxLayout();
+    characterActionLayout->addWidget(m_importCharacterZipButton);
     characterActionLayout->addWidget(m_importCharacterButton);
-    characterActionLayout->addWidget(m_deleteCharacterButton);
     characterActionLayout->addWidget(m_exportCharacterButton);
-    characterActionLayout->addWidget(m_openUserCharacterDirButton);
-    characterActionLayout->addWidget(m_characterStatusLabel, 1);
+    characterActionLayout->addWidget(m_deleteCharacterButton);
+    characterActionLayout->addStretch();
+
+    auto *characterSecondaryActionLayout = new QHBoxLayout();
+    characterSecondaryActionLayout->addWidget(m_openUserCharacterDirButton);
+    characterSecondaryActionLayout->addWidget(m_characterStatusLabel, 1);
 
     auto *characterPersonaDivider = new QFrame(this);
     characterPersonaDivider->setFrameShape(QFrame::HLine);
@@ -1735,7 +1399,7 @@ SettingsDialog::SettingsDialog(
     m_characterPersonaSourceLabel->setWordWrap(true);
 
     auto *characterPersonaRuleHintLabel = new QLabel(
-        QStringLiteral("人设仅用于定制当前角色的身份、说话语气与口头禅；程序固定的气泡排版、提醒/天气/联网/识屏/长期记忆说明与能力安全边界会自动拼接在人设之后生效。"),
+        QStringLiteral("人设仅用于定制当前角色的身份、说话语气与口头禅；程序固定的气泡排版、联网/识屏/长期记忆说明与能力安全边界会自动拼接在人设之后生效。"),
         this);
     characterPersonaRuleHintLabel->setObjectName(QStringLiteral("HintLabel"));
     characterPersonaRuleHintLabel->setWordWrap(true);
@@ -1789,6 +1453,7 @@ SettingsDialog::SettingsDialog(
     characterPageLayout->addWidget(characterTitleLabel);
     characterPageLayout->addLayout(characterFormLayout);
     characterPageLayout->addLayout(characterActionLayout);
+    characterPageLayout->addLayout(characterSecondaryActionLayout);
     characterPageLayout->addWidget(characterHintLabel);
     characterPageLayout->addWidget(characterPersonaDivider);
     characterPageLayout->addWidget(characterPersonaTitleLabel);
@@ -1805,28 +1470,24 @@ SettingsDialog::SettingsDialog(
     auto *characterPage = new QWidget(this);
     characterPage->setLayout(characterPageLayout);
 
-    auto *navigationList = new QListWidget(this);
-    navigationList->setObjectName(QStringLiteral("SettingsNavigation"));
-    navigationList->setFixedWidth(150);
-    navigationList->setFrameShape(QFrame::NoFrame);
-    navigationList->setSpacing(4);
-    navigationList->addItem(QStringLiteral("AI 配置"));
-    navigationList->addItem(QStringLiteral("聊天"));
-    navigationList->addItem(QStringLiteral("长期记忆"));
-    navigationList->addItem(QStringLiteral("天气"));
-    navigationList->addItem(QStringLiteral("联网"));
-    navigationList->addItem(QStringLiteral("提醒"));
-    navigationList->addItem(QStringLiteral("应用"));
-    navigationList->addItem(QStringLiteral("角色"));
+    m_navigationList = new QListWidget(this);
+    m_navigationList->setObjectName(QStringLiteral("SettingsNavigation"));
+    m_navigationList->setFixedWidth(150);
+    m_navigationList->setFrameShape(QFrame::NoFrame);
+    m_navigationList->setSpacing(4);
+    m_navigationList->addItem(QStringLiteral("AI 配置"));
+    m_navigationList->addItem(QStringLiteral("聊天"));
+    m_navigationList->addItem(QStringLiteral("长期记忆"));
+    m_navigationList->addItem(QStringLiteral("联网"));
+    m_navigationList->addItem(QStringLiteral("应用"));
+    m_navigationList->addItem(QStringLiteral("角色"));
 
     auto *pageStack = new QStackedWidget(this);
     pageStack->setObjectName(QStringLiteral("SettingsPages"));
     pageStack->addWidget(wrapInScrollArea(aiPage, pageStack));
     pageStack->addWidget(wrapInScrollArea(chatPage, pageStack));
     pageStack->addWidget(wrapInScrollArea(memoryPage, pageStack));
-    pageStack->addWidget(wrapInScrollArea(weatherPage, pageStack));
     pageStack->addWidget(wrapInScrollArea(webPage, pageStack));
-    pageStack->addWidget(wrapInScrollArea(reminderPage, pageStack));
     pageStack->addWidget(wrapInScrollArea(appPage, pageStack));
     pageStack->addWidget(wrapInScrollArea(characterPage, pageStack));
 
@@ -1835,6 +1496,10 @@ SettingsDialog::SettingsDialog(
     {
         comboBox->setFocusPolicy(Qt::StrongFocus);
         comboBox->installEventFilter(wheelGuard);
+        if (QLineEdit *lineEdit = comboBox->lineEdit())
+        {
+            lineEdit->installEventFilter(wheelGuard);
+        }
     }
     for (QSpinBox *spinBox : pageStack->findChildren<QSpinBox *>())
     {
@@ -1847,13 +1512,13 @@ SettingsDialog::SettingsDialog(
         doubleSpinBox->installEventFilter(wheelGuard);
     }
 
-    connect(navigationList, &QListWidget::currentRowChanged, pageStack, &QStackedWidget::setCurrentIndex);
-    navigationList->setCurrentRow(0);
+    connect(m_navigationList, &QListWidget::currentRowChanged, pageStack, &QStackedWidget::setCurrentIndex);
+    m_navigationList->setCurrentRow(0);
 
     auto *contentLayout = new QHBoxLayout();
     contentLayout->setContentsMargins(0, 0, 0, 0);
     contentLayout->setSpacing(12);
-    contentLayout->addWidget(navigationList);
+    contentLayout->addWidget(m_navigationList);
     contentLayout->addWidget(pageStack, 1);
 
     auto *buttonBox = new QDialogButtonBox(QDialogButtonBox::Save | QDialogButtonBox::Cancel, this);
@@ -1880,6 +1545,12 @@ SettingsDialog::SettingsDialog(
         "}"
         "QLineEdit:focus, QKeySequenceEdit:focus, QComboBox:focus, QSpinBox:focus, QDoubleSpinBox:focus {"
         "  border: 1px solid #2e90fa;"
+        "}"
+        "QComboBox QLineEdit {"
+        "  min-height: 0px; border: none; border-radius: 0px; padding: 0px; background: transparent;"
+        "}"
+        "QComboBox QLineEdit:focus {"
+        "  border: none;"
         "}"
         "QPlainTextEdit {"
         "  border: 1px solid #98a2b3; border-radius: 6px;"
@@ -1957,8 +1628,17 @@ SettingsDialog::SettingsDialog(
         "QPushButton:disabled { color: #98a2b3; background: #f2f4f7; }"
         "QPushButton:hover:enabled { background: #f9fafb; }"));
 
-    connect(m_providerComboBox, &QComboBox::currentTextChanged, this, [this]() {
+    connect(m_providerComboBox, QOverload<int>::of(&QComboBox::currentIndexChanged), this, [this]() {
         switchProvider(m_providerComboBox->currentData().toString());
+    });
+    connect(m_addCustomProviderButton, &QPushButton::clicked, this, [this]() {
+        addCustomProvider();
+    });
+    connect(m_renameCustomProviderButton, &QPushButton::clicked, this, [this]() {
+        renameCurrentCustomProvider();
+    });
+    connect(m_deleteCustomProviderButton, &QPushButton::clicked, this, [this]() {
+        deleteCurrentCustomProvider();
     });
     connect(m_protocolComboBox, &QComboBox::currentIndexChanged, this, [this]() {
         handleCustomProtocolChanged();
@@ -1969,8 +1649,15 @@ SettingsDialog::SettingsDialog(
     connect(m_apiKeyEdit, &QLineEdit::textChanged, this, [this]() {
         refreshWebCapabilityStatus();
     });
-    connect(m_modelEdit, &QLineEdit::textChanged, this, [this]() {
+    connect(m_modelComboBox, &QComboBox::editTextChanged, this, [this]() {
         refreshWebCapabilityStatus();
+        refreshModelSuggestionsAndFavoritesUi(false);
+    });
+    connect(m_toggleFavoriteModelButton, &QPushButton::clicked, this, [this]() {
+        toggleCurrentModelFavorite();
+    });
+    connect(m_fetchModelsButton, &QPushButton::clicked, this, [this]() {
+        openModelPickerDialog();
     });
     connect(m_pathEdit, &QLineEdit::textChanged, this, [this]() {
         refreshWebCapabilityStatus();
@@ -2047,9 +1734,6 @@ SettingsDialog::SettingsDialog(
     connect(m_clearMemoriesButton, &QPushButton::clicked, this, [this]() {
         clearAllLongTermMemories();
     });
-    connect(m_testWeatherDefaultCityButton, &QPushButton::clicked, this, [this]() {
-        testWeatherDefaultCity();
-    });
     connect(m_webEnabledCheckBox, &QCheckBox::toggled, this, [this]() {
         refreshWebCapabilityStatus();
     });
@@ -2059,6 +1743,9 @@ SettingsDialog::SettingsDialog(
     });
     connect(m_testWebButton, &QPushButton::clicked, this, [this]() {
         testWebMode();
+    });
+    connect(m_importCharacterZipButton, &QPushButton::clicked, this, [this]() {
+        importCharacterArchive();
     });
     connect(m_importCharacterButton, &QPushButton::clicked, this, [this]() {
         importCharacterFolder();
@@ -2119,6 +1806,10 @@ SettingsDialog::SettingsDialog(
         clampToSingleShortcut(m_captureScreenShortcutEdit);
         updateShortcutAndVisionUiState();
     });
+    connect(m_toggleVisibilityShortcutEdit, &QKeySequenceEdit::keySequenceChanged, this, [this, clampToSingleShortcut]() {
+        clampToSingleShortcut(m_toggleVisibilityShortcutEdit);
+        updateShortcutAndVisionUiState();
+    });
     connect(m_clearToggleChatShortcutButton, &QPushButton::clicked, this, [this]() {
         m_toggleChatShortcutEdit->clear();
         updateShortcutAndVisionUiState();
@@ -2135,6 +1826,15 @@ SettingsDialog::SettingsDialog(
     connect(m_resetCaptureShortcutButton, &QPushButton::clicked, this, [this]() {
         m_captureScreenShortcutEdit->setKeySequence(
             QKeySequence::fromString(DesktopShortcutController::defaultCaptureScreenShortcut(), QKeySequence::PortableText));
+        updateShortcutAndVisionUiState();
+    });
+    connect(m_clearToggleVisibilityShortcutButton, &QPushButton::clicked, this, [this]() {
+        m_toggleVisibilityShortcutEdit->clear();
+        updateShortcutAndVisionUiState();
+    });
+    connect(m_resetToggleVisibilityShortcutButton, &QPushButton::clicked, this, [this]() {
+        m_toggleVisibilityShortcutEdit->setKeySequence(
+            QKeySequence::fromString(DesktopShortcutController::defaultToggleVisibilityShortcut(), QKeySequence::PortableText));
         updateShortcutAndVisionUiState();
     });
     connect(m_visionProviderModeComboBox, &QComboBox::currentIndexChanged, this, [this]() {
@@ -2173,20 +1873,8 @@ SettingsDialog::SettingsDialog(
     connect(m_testAgentBridgeButton, &QPushButton::clicked, this, [this]() {
         testAgentBridgeConnection();
     });
-    connect(m_reminderStatusFilterComboBox, &QComboBox::currentIndexChanged, this, [this]() {
-        reloadReminderList();
-    });
-    connect(m_reminderListWidget, &QListWidget::currentItemChanged, this, [this]() {
-        updateReminderActionButtons();
-    });
-    connect(m_cancelReminderButton, &QPushButton::clicked, this, [this]() {
-        cancelSelectedReminder();
-    });
-    connect(m_editReminderButton, &QPushButton::clicked, this, [this]() {
-        editSelectedReminder();
-    });
-    connect(m_clearFinishedRemindersButton, &QPushButton::clicked, this, [this]() {
-        clearFinishedReminders();
+    connect(m_cleanupExternalMountsButton, &QPushButton::clicked, this, [this]() {
+        cleanupAllExternalMountsAndStartup();
     });
     connect(m_reminderSoundComboBox, &QComboBox::currentIndexChanged, this, [this]() {
         updateReminderSoundButtons();
@@ -2200,7 +1888,6 @@ SettingsDialog::SettingsDialog(
     connect(m_testReminderSoundButton, &QPushButton::clicked, this, [this]() {
         testSelectedReminderSound();
     });
-    updateReminderActionButtons();
     updateReminderSoundButtons();
     refreshWebCapabilityStatus();
     refreshAgentHookStatuses();
@@ -2215,13 +1902,13 @@ SettingsDialog::~SettingsDialog()
     {
         m_testProvider->cancel();
     }
+    if (m_modelFetcher)
+    {
+        m_modelFetcher->cancel();
+    }
     if (m_webTestManager)
     {
         m_webTestManager->cancel();
-    }
-    if (m_weatherTestManager)
-    {
-        m_weatherTestManager->cancel();
     }
     if (m_agentBridgeTestProcess != nullptr)
     {
@@ -2306,6 +1993,7 @@ AppConfig SettingsDialog::appConfig() const
     config.enableGlobalShortcuts = m_enableGlobalShortcutsCheckBox->isChecked();
     config.toggleChatShortcut = m_toggleChatShortcutEdit->keySequence().toString(QKeySequence::PortableText).trimmed();
     config.captureScreenShortcut = m_captureScreenShortcutEdit->keySequence().toString(QKeySequence::PortableText).trimmed();
+    config.toggleVisibilityShortcut = m_toggleVisibilityShortcutEdit->keySequence().toString(QKeySequence::PortableText).trimmed();
     config.visionProviderMode = m_visionProviderModeComboBox->currentData().toString().trimmed();
     if (config.visionProviderMode.isEmpty())
     {
@@ -2326,6 +2014,14 @@ void SettingsDialog::setRuntimeShortcutStatusSummary(const QString &summary)
     updateShortcutAndVisionUiState();
 }
 
+void SettingsDialog::setCurrentPageIndex(int index)
+{
+    if (m_navigationList != nullptr && index >= 0 && index < m_navigationList->count())
+    {
+        m_navigationList->setCurrentRow(index);
+    }
+}
+
 void SettingsDialog::updateShortcutAndVisionUiState()
 {
     const bool enabled = m_enableGlobalShortcutsCheckBox->isChecked();
@@ -2335,6 +2031,9 @@ void SettingsDialog::updateShortcutAndVisionUiState()
     m_captureScreenShortcutEdit->setEnabled(enabled);
     m_clearCaptureShortcutButton->setEnabled(enabled);
     m_resetCaptureShortcutButton->setEnabled(enabled);
+    m_toggleVisibilityShortcutEdit->setEnabled(enabled);
+    m_clearToggleVisibilityShortcutButton->setEnabled(enabled);
+    m_resetToggleVisibilityShortcutButton->setEnabled(enabled);
 
     const QString visionMode = m_visionProviderModeComboBox->currentData().toString().trimmed();
     if (visionMode == QStringLiteral("follow"))
@@ -2346,30 +2045,36 @@ void SettingsDialog::updateShortcutAndVisionUiState()
     {
         m_visionModelOverrideEdit->setPlaceholderText(
             QStringLiteral("可选：留空则使用「%1」分组在 AI 配置页已填的模型；也可指定该服务商下的其他多模态模型")
-                .arg(providerDisplayName(visionMode)));
+                .arg(providerDisplayLabel(visionMode)));
     }
 
     if (!enabled)
     {
-        m_shortcutStatusHintLabel->setText(QStringLiteral("全局快捷键已关闭，仍可通过右键菜单与输入框按钮使用识屏。"));
+        m_shortcutStatusHintLabel->setText(QStringLiteral("全局快捷键已关闭，仍可通过右键菜单与输入框按钮使用隐藏及识屏。"));
         m_shortcutStatusHintLabel->setStyleSheet(QStringLiteral("color: #667085;"));
         return;
     }
 
     const QString toggleRaw = m_toggleChatShortcutEdit->keySequence().toString(QKeySequence::PortableText).trimmed();
     const QString captureRaw = m_captureScreenShortcutEdit->keySequence().toString(QKeySequence::PortableText).trimmed();
+    const QString visibilityRaw = m_toggleVisibilityShortcutEdit->keySequence().toString(QKeySequence::PortableText).trimmed();
     QString validationError;
     if (!DesktopShortcutController::validateShortcutText(toggleRaw, &validationError)
-        || !DesktopShortcutController::validateShortcutText(captureRaw, &validationError))
+        || !DesktopShortcutController::validateShortcutText(captureRaw, &validationError)
+        || !DesktopShortcutController::validateShortcutText(visibilityRaw, &validationError))
     {
         m_shortcutStatusHintLabel->setText(validationError);
         m_shortcutStatusHintLabel->setStyleSheet(QStringLiteral("color: #b42318;"));
         return;
     }
 
-    if (!toggleRaw.isEmpty() && toggleRaw == captureRaw)
+    const bool hasDuplicateShortcut =
+        (!toggleRaw.isEmpty() && toggleRaw == captureRaw)
+        || (!toggleRaw.isEmpty() && toggleRaw == visibilityRaw)
+        || (!captureRaw.isEmpty() && captureRaw == visibilityRaw);
+    if (hasDuplicateShortcut)
     {
-        m_shortcutStatusHintLabel->setText(QStringLiteral("两项快捷键不能相同，请修改其中一项或留空。"));
+        m_shortcutStatusHintLabel->setText(QStringLiteral("全局快捷键之间不能重复，请修改冲突项或留空。"));
         m_shortcutStatusHintLabel->setStyleSheet(QStringLiteral("color: #b42318;"));
         return;
     }
@@ -2383,20 +2088,6 @@ void SettingsDialog::updateShortcutAndVisionUiState()
         m_shortcutStatusHintLabel->setText(QStringLiteral("点击保存后立即注册全局快捷键。"));
     }
     m_shortcutStatusHintLabel->setStyleSheet(QStringLiteral("color: #667085;"));
-}
-
-WeatherConfig SettingsDialog::weatherConfig() const
-{
-    WeatherConfig config = m_weatherConfig;
-    config.provider = WeatherProviderCodec::normalizedProviderSetting(
-        m_weatherProviderComboBox != nullptr
-            ? m_weatherProviderComboBox->currentData().toString()
-            : config.provider);
-    config.defaultCityName = m_weatherDefaultCityEdit->text().trimmed();
-    config.autoLocateWhenNoDefault = m_weatherAutoLocateCheckBox->isChecked();
-    config.language = QStringLiteral("zh");
-    config.timeoutMs = qBound(3000, config.timeoutMs, 60000);
-    return config;
 }
 
 WebConfig SettingsDialog::webConfig() const
@@ -2419,46 +2110,6 @@ WebConfig SettingsDialog::webConfig() const
     return config;
 }
 
-void SettingsDialog::testWeatherDefaultCity()
-{
-    const QString cityName = m_weatherDefaultCityEdit->text().trimmed();
-    if (cityName.isEmpty())
-    {
-        m_weatherStatusLabel->setText(QStringLiteral("请先填写默认城市。"));
-        return;
-    }
-
-    if (!m_weatherTestManager)
-    {
-        m_weatherStatusLabel->setText(QStringLiteral("天气城市测试初始化失败。"));
-        return;
-    }
-
-    m_testWeatherDefaultCityButton->setEnabled(false);
-    m_weatherStatusLabel->setText(QStringLiteral("正在测试默认城市..."));
-
-    WeatherConfig config = weatherConfig();
-    config.defaultCityName = cityName;
-    QPointer<SettingsDialog> dialog(this);
-    m_weatherTestManager->resolveLocationForTest(cityName, config, [dialog](const LocationTestResult &result) {
-        if (dialog.isNull())
-        {
-            return;
-        }
-
-        dialog->m_testWeatherDefaultCityButton->setEnabled(true);
-        if (!result.success)
-        {
-            dialog->m_weatherStatusLabel->setText(result.errorMessage.isEmpty()
-                ? QStringLiteral("城市测试失败。")
-                : result.errorMessage);
-            return;
-        }
-
-        dialog->m_weatherStatusLabel->setText(weatherLocationTestDisplayText(result));
-    });
-}
-
 void SettingsDialog::refreshWebCapabilityStatus()
 {
     if (!m_webCapabilityStatusLabel)
@@ -2469,7 +2120,7 @@ void SettingsDialog::refreshWebCapabilityStatus()
     const QString provider = normalizedProviderName(m_providerComboBox->currentData().toString());
     const AIConfig config = runtimeConfigFromForm(provider);
     const WebCapability capability = WebCapabilityDetector::detect(config, webConfig());
-    m_webCapabilityStatusLabel->setText(webCapabilityDisplayText(provider, capability));
+    m_webCapabilityStatusLabel->setText(webCapabilityDisplayText(providerDisplayLabel(provider), capability));
 }
 
 void SettingsDialog::syncWebModeControlsForProvider(const QString &provider)
@@ -2478,7 +2129,7 @@ void SettingsDialog::syncWebModeControlsForProvider(const QString &provider)
     if (m_webProviderModeRowLabel != nullptr)
     {
         m_webProviderModeRowLabel->setText(
-            QStringLiteral("Provider 模式（%1）").arg(providerDisplayName(normalizedProvider)));
+            QStringLiteral("Provider 模式（%1）").arg(providerDisplayLabel(normalizedProvider)));
     }
     if (m_webProviderModeComboBox != nullptr)
     {
@@ -2530,13 +2181,14 @@ void SettingsDialog::testWebMode()
         return;
     }
 
+    const QString todayText = QDate::currentDate().toString(QStringLiteral("yyyy-MM-dd"));
     ChatRequest request;
     request.messages.append(ChatMessage{
         QStringLiteral("system"),
-        QStringLiteral("你是桌宠助手。请用中文简短回答，并尽量返回来源。")});
+        QStringLiteral("你是桌宠助手，今天日期是 %1。请用中文简短回答，如当前模型无法联网，请直接明确回复“无法联网”，不要编造链接。").arg(todayText)});
     request.messages.append(ChatMessage{
         QStringLiteral("user"),
-        QStringLiteral("请联网确认 Qt 6 的最新稳定版本，并给出来源。")});
+        QStringLiteral("请通过联网查询截至 %1 近期的一条真实开源技术或编程语言动态（简要一句话 + 原文日期与来源链接）。").arg(todayText)});
 
     WebChatRequest webRequest;
     webRequest.chatRequest = request;
@@ -2562,22 +2214,44 @@ void SettingsDialog::testWebMode()
             return;
         }
 
-        if (!response.usedWeb)
+        QString preview = response.content;
+        preview.replace(QLatin1Char('\r'), QLatin1Char(' '));
+        preview.replace(QLatin1Char('\n'), QLatin1Char(' '));
+        preview = preview.simplified();
+        if (preview.size() > 120)
         {
-            dialog->m_webStatusLabel->setText(
-                QStringLiteral("警告：接口返回成功，但未检测到服务端联网痕迹或来源引用（实际联网：否）。当前中转站或模型可能忽略了搜索参数，请确认所选联网协议、模型是否支持联网，或更换支持透传的中转渠道。"));
+            preview = preview.left(120) + QStringLiteral("...");
+        }
+
+        if (response.usedWeb)
+        {
+            dialog->m_webStatusLabel->setText(response.citations.isEmpty()
+                ? QStringLiteral("联网模式测试成功：已检测到服务端原生联网调用（来源数：0）。\n回复预览：%1").arg(preview)
+                : QStringLiteral("联网模式测试成功：已触发服务端原生联网（来源数：%1）。\n回复预览：%2")
+                    .arg(response.citations.size())
+                    .arg(preview));
             return;
         }
 
-        if (response.citations.isEmpty())
+        if (response.inferredFromContent)
         {
             dialog->m_webStatusLabel->setText(
-                QStringLiteral("联网模式测试成功：已检测到服务端联网调用，但未返回可展示来源（来源数：0）。"));
+                QStringLiteral("联网模式测试通过（中转正文合并模式，已从正文识别 %1 条来源链接）：\n回复预览：%2")
+                    .arg(response.citations.size())
+                    .arg(preview));
             return;
         }
 
-        dialog->m_webStatusLabel->setText(QStringLiteral("联网模式测试成功：已触发服务端联网，返回来源数：%1。")
-            .arg(response.citations.size()));
+        if (WebProtocolCodec::hasExplicitOfflineDisclaimer(response.content))
+        {
+            dialog->m_webStatusLabel->setText(
+                QStringLiteral("警告：接口返回成功，但模型回复表明当前未联网（实际联网：否）。\n回复预览：%1").arg(preview));
+            return;
+        }
+
+        dialog->m_webStatusLabel->setText(
+            QStringLiteral("接口返回成功，但未检测到结构化联网元数据或外部链接，请核对下方回复是否具备实时性：\n回复预览：%1")
+                .arg(preview));
     });
 }
 
@@ -2598,19 +2272,25 @@ void SettingsDialog::accept()
     {
         const QString toggleRaw = m_toggleChatShortcutEdit->keySequence().toString(QKeySequence::PortableText).trimmed();
         const QString captureRaw = m_captureScreenShortcutEdit->keySequence().toString(QKeySequence::PortableText).trimmed();
+        const QString visibilityRaw = m_toggleVisibilityShortcutEdit->keySequence().toString(QKeySequence::PortableText).trimmed();
         QString shortcutError;
         if (!DesktopShortcutController::validateShortcutText(toggleRaw, &shortcutError)
-            || !DesktopShortcutController::validateShortcutText(captureRaw, &shortcutError))
+            || !DesktopShortcutController::validateShortcutText(captureRaw, &shortcutError)
+            || !DesktopShortcutController::validateShortcutText(visibilityRaw, &shortcutError))
         {
             QMessageBox::warning(this, QStringLiteral("快捷键格式无效"), shortcutError);
             return;
         }
-        if (!toggleRaw.isEmpty() && toggleRaw == captureRaw)
+        const bool hasDuplicateShortcut =
+            (!toggleRaw.isEmpty() && toggleRaw == captureRaw)
+            || (!toggleRaw.isEmpty() && toggleRaw == visibilityRaw)
+            || (!captureRaw.isEmpty() && captureRaw == visibilityRaw);
+        if (hasDuplicateShortcut)
         {
             QMessageBox::warning(
                 this,
                 QStringLiteral("快捷键重复"),
-                QStringLiteral("“呼出/收起对话”与“区域框选识屏”的快捷键不能相同。"));
+                QStringLiteral("“呼出/收起对话”、“区域框选识屏”与“隐藏/显示桌宠”的快捷键两两之间不能相同。"));
             return;
         }
     }
@@ -2716,13 +2396,15 @@ SettingsDialog::ProviderSnapshot SettingsDialog::providerSnapshotFromConfig(
 {
     const QString normalizedProvider = normalizedProviderName(provider);
     ProviderSnapshot snapshot;
-    if (normalizedProvider == QStringLiteral("custom"))
+    snapshot.displayName = isCustomAIProviderId(normalizedProvider)
+        ? config.displayName.trimmed()
+        : QString();
+    const QString protocol = config.protocol.trimmed();
+    if (protocol == QStringLiteral("google-generative-language")
+        || protocol == QStringLiteral("anthropic-messages")
+        || protocol == QStringLiteral("openai-compatible"))
     {
-        const QString protocol = config.protocol.trimmed();
-        snapshot.protocol = (protocol == QStringLiteral("google-generative-language")
-                             || protocol == QStringLiteral("openai-compatible"))
-            ? protocol
-            : QStringLiteral("openai-compatible");
+        snapshot.protocol = protocol;
     }
     else
     {
@@ -2737,6 +2419,7 @@ SettingsDialog::ProviderSnapshot SettingsDialog::providerSnapshotFromConfig(
     snapshot.temperatureHundredths = qBound(0, qRound(config.temperature * 100.0), 200);
     snapshot.maxTokens = qBound(1, config.maxTokens, 200000);
     snapshot.allowPlainApiKey = config.allowPlainApiKey;
+    snapshot.favoriteModels = sanitizeAIModelList(config.favoriteModels, MaxFavoriteAIModels);
     return snapshot;
 }
 
@@ -2744,27 +2427,29 @@ QMap<QString, SettingsDialog::ProviderSnapshot> SettingsDialog::currentProviderS
 {
     QMap<QString, ProviderSnapshot> snapshots;
     const QString activeFormProvider = normalizedProviderName(m_providerComboBox->currentData().toString());
-    const QStringList allProviders = {
-        QStringLiteral("openai"),
-        QStringLiteral("google"),
-        QStringLiteral("deepseek"),
-        QStringLiteral("custom"),
-    };
+    QStringList allProviders = builtInAIProviderIds();
+    allProviders.append(orderedCustomAIProviderIds(m_configStore));
 
     for (const QString &provider : allProviders)
     {
         if (provider == activeFormProvider)
         {
             ProviderSnapshot snapshot;
+            const AIConfig storedConfig = m_configStore.providers.value(provider, defaultAIConfigForProvider(provider));
+            if (isCustomAIProviderId(provider))
+            {
+                snapshot.displayName = storedConfig.displayName.trimmed();
+            }
             snapshot.protocol = activeFormProtocol(provider);
             snapshot.baseUrl = m_baseUrlEdit->text().trimmed();
             snapshot.apiKey = m_apiKeyEdit->text();
-            snapshot.model = m_modelEdit->text().trimmed();
+            snapshot.model = currentFormModelText();
             snapshot.path = m_pathEdit->text().trimmed();
             snapshot.timeoutMs = m_timeoutSpinBox->value();
             snapshot.temperatureHundredths = qRound(m_temperatureSpinBox->value() * 100.0);
             snapshot.maxTokens = m_maxTokensSpinBox->value();
             snapshot.allowPlainApiKey = m_allowPlainApiKeyCheckBox->isChecked();
+            snapshot.favoriteModels = sanitizeAIModelList(storedConfig.favoriteModels, MaxFavoriteAIModels);
             snapshots.insert(provider, snapshot);
             continue;
         }
@@ -2781,7 +2466,6 @@ void SettingsDialog::captureInitialSettingsSnapshot()
     m_initialActiveProvider = normalizedProviderName(m_providerComboBox->currentData().toString());
     m_initialProviderSnapshots = currentProviderSnapshots();
     m_initialAppConfig = appConfig();
-    m_initialWeatherConfig = weatherConfig();
     m_initialWebConfig = webConfig();
 }
 
@@ -2809,7 +2493,8 @@ bool SettingsDialog::hasUnsavedChanges() const
 
         const ProviderSnapshot &initial = it.value();
         const ProviderSnapshot &current = currentIt.value();
-        if (initial.protocol != current.protocol
+        if (initial.displayName != current.displayName
+            || initial.protocol != current.protocol
             || initial.baseUrl != current.baseUrl
             || initial.apiKey != current.apiKey
             || initial.model != current.model
@@ -2817,14 +2502,14 @@ bool SettingsDialog::hasUnsavedChanges() const
             || initial.timeoutMs != current.timeoutMs
             || initial.temperatureHundredths != current.temperatureHundredths
             || initial.maxTokens != current.maxTokens
-            || initial.allowPlainApiKey != current.allowPlainApiKey)
+            || initial.allowPlainApiKey != current.allowPlainApiKey
+            || initial.favoriteModels != current.favoriteModels)
         {
             return true;
         }
     }
 
     if (!sameAppConfigForSettings(appConfig(), m_initialAppConfig)
-        || !sameWeatherConfigForSettings(weatherConfig(), m_initialWeatherConfig)
         || !sameWebConfigForSettings(webConfig(), m_initialWebConfig)
         || hasUnsavedCharacterPersonaDraft())
     {
@@ -2842,7 +2527,6 @@ bool SettingsDialog::buildAIConfigStore(AIConfigStore *store, QString *errorMess
     }
 
     AIConfigStore result = m_configStore;
-    result.providers.remove(QStringLiteral("claude"));
     result.providers.remove(QStringLiteral("calude"));
 
     const QString provider = normalizedProviderName(m_providerComboBox->currentData().toString());
@@ -2881,6 +2565,224 @@ void SettingsDialog::cacheCurrentProvider()
     m_configStore.providers.insert(m_currentProvider, config);
 }
 
+QString SettingsDialog::providerDisplayLabel(const QString &provider) const
+{
+    const QString normalized = normalizedProviderName(provider);
+    if (isCustomAIProviderId(normalized))
+    {
+        return aiProviderDisplayName(normalized, m_configStore.providers.value(normalized).displayName);
+    }
+
+    return aiProviderDisplayName(normalized);
+}
+
+void SettingsDialog::rebuildProviderComboBoxes(const QString &selectedProviderId)
+{
+    QStringList allProviders = builtInAIProviderIds();
+    const QStringList customIds = orderedCustomAIProviderIds(m_configStore);
+    allProviders.append(customIds);
+
+    const QString targetProvider = allProviders.contains(normalizedProviderName(selectedProviderId))
+        ? normalizedProviderName(selectedProviderId)
+        : customIds.first();
+
+    {
+        const QSignalBlocker blocker(m_providerComboBox);
+        m_providerComboBox->clear();
+        for (const QString &id : allProviders)
+        {
+            m_providerComboBox->addItem(providerDisplayLabel(id), id);
+        }
+        const int targetIndex = m_providerComboBox->findData(targetProvider);
+        m_providerComboBox->setCurrentIndex(targetIndex >= 0 ? targetIndex : 0);
+    }
+
+    if (m_visionProviderModeComboBox != nullptr)
+    {
+        const QString currentVision = m_visionProviderModeComboBox->currentData().toString().trimmed();
+        const QSignalBlocker visionBlocker(m_visionProviderModeComboBox);
+        m_visionProviderModeComboBox->clear();
+        m_visionProviderModeComboBox->addItem(
+            QStringLiteral("跟随当前主 AI 配置（默认，需当前模型支持多模态）"),
+            QStringLiteral("follow"));
+        for (const QString &id : allProviders)
+        {
+            m_visionProviderModeComboBox->addItem(
+                QStringLiteral("使用已配置的 %1 分组").arg(providerDisplayLabel(id)),
+                id);
+        }
+        int visionIndex = m_visionProviderModeComboBox->findData(currentVision);
+        if (visionIndex < 0)
+        {
+            visionIndex = 0;
+        }
+        m_visionProviderModeComboBox->setCurrentIndex(visionIndex);
+    }
+
+    updateCustomProviderActionButtons(targetProvider);
+}
+
+void SettingsDialog::updateCustomProviderActionButtons(const QString &provider)
+{
+    const QString normalized = normalizedProviderName(provider);
+    const bool isCustom = isCustomAIProviderId(normalized);
+    if (m_renameCustomProviderButton != nullptr)
+    {
+        m_renameCustomProviderButton->setEnabled(isCustom);
+    }
+    if (m_deleteCustomProviderButton != nullptr)
+    {
+        const int customCount = orderedCustomAIProviderIds(m_configStore).size();
+        m_deleteCustomProviderButton->setEnabled(isCustom && customCount > 1);
+    }
+}
+
+void SettingsDialog::addCustomProvider()
+{
+    const QStringList existingCustomIds = orderedCustomAIProviderIds(m_configStore);
+    const QString defaultLabel = QStringLiteral("自定义 %1").arg(existingCustomIds.size());
+    bool ok = false;
+    const QString rawName = QInputDialog::getText(
+        this,
+        QStringLiteral("新增自定义服务商"),
+        QStringLiteral("请输入备注名称（例如“硅基流动”、“OpenRouter”或“本地 Ollama”）："),
+        QLineEdit::Normal,
+        defaultLabel,
+        &ok);
+    if (!ok)
+    {
+        return;
+    }
+
+    cacheCurrentProvider();
+    cacheCurrentProviderWebMode();
+
+    const QString newId = nextCustomAIProviderId(m_configStore);
+    AIConfig newConfig = defaultAIConfigForProvider(newId);
+    newConfig.displayName = rawName.trimmed().left(40);
+    m_configStore.providers.insert(newId, newConfig);
+    m_webConfig.setModeForProvider(newId, QStringLiteral("auto"));
+
+    if (m_testProvider && m_testProvider->isBusy())
+    {
+        m_testProvider->cancel();
+        m_testConnectionButton->setEnabled(true);
+    }
+    if (m_modelFetcher && m_modelFetcher->isBusy())
+    {
+        m_modelFetcher->cancel();
+    }
+
+    m_currentProvider = newId;
+    rebuildProviderComboBoxes(newId);
+    loadProviderConfig(newId);
+    syncWebModeControlsForProvider(newId);
+    refreshWebCapabilityStatus();
+    updateShortcutAndVisionUiState();
+    setTestStatus(QStringLiteral("已新增自定义服务商，填写参数后点击底部 OK / Save 生效。"), QStringLiteral("info"));
+}
+
+void SettingsDialog::renameCurrentCustomProvider()
+{
+    const QString normalized = normalizedProviderName(m_currentProvider);
+    if (!isCustomAIProviderId(normalized))
+    {
+        return;
+    }
+
+    cacheCurrentProvider();
+    AIConfig config = m_configStore.providers.value(normalized, defaultAIConfigForProvider(normalized));
+    bool ok = false;
+    const QString rawName = QInputDialog::getText(
+        this,
+        QStringLiteral("重命名自定义服务商"),
+        QStringLiteral("请输入新的备注名称（留空则显示默认名称）："),
+        QLineEdit::Normal,
+        config.displayName,
+        &ok);
+    if (!ok)
+    {
+        return;
+    }
+
+    config.displayName = rawName.trimmed().left(40);
+    m_configStore.providers.insert(normalized, config);
+    rebuildProviderComboBoxes(normalized);
+    syncWebModeControlsForProvider(normalized);
+    refreshWebCapabilityStatus();
+    updateShortcutAndVisionUiState();
+    setTestStatus(QStringLiteral("已更新显示名称，点击底部 OK / Save 生效。"), QStringLiteral("info"));
+}
+
+void SettingsDialog::deleteCurrentCustomProvider()
+{
+    const QString normalized = normalizedProviderName(m_currentProvider);
+    if (!isCustomAIProviderId(normalized))
+    {
+        return;
+    }
+
+    const QStringList customIds = orderedCustomAIProviderIds(m_configStore);
+    if (customIds.size() <= 1)
+    {
+        QMessageBox::information(
+            this,
+            QStringLiteral("无法删除最后一个自定义服务商"),
+            QStringLiteral("至少会保留一个自定义服务商槽位；如需重置参数，请点击下方的「清空当前配置」。"));
+        return;
+    }
+
+    const QMessageBox::StandardButton result = QMessageBox::question(
+        this,
+        QStringLiteral("删除自定义服务商"),
+        QStringLiteral("确定要删除自定义服务商 \"%1\" 吗？\n\n点击底部 OK / Save 后才会正式移除本地配置与密钥。")
+            .arg(providerDisplayLabel(normalized)),
+        QMessageBox::Yes | QMessageBox::Cancel,
+        QMessageBox::Cancel);
+    if (result != QMessageBox::Yes)
+    {
+        return;
+    }
+
+    if (m_testProvider && m_testProvider->isBusy())
+    {
+        m_testProvider->cancel();
+        m_testConnectionButton->setEnabled(true);
+    }
+    if (m_modelFetcher && m_modelFetcher->isBusy())
+    {
+        m_modelFetcher->cancel();
+    }
+    if (m_webTestManager && m_webTestManager->isBusy())
+    {
+        m_webTestManager->cancel();
+        m_testWebButton->setEnabled(true);
+        m_webStatusLabel->setText(QStringLiteral("联网测试已取消。"));
+    }
+
+    const int currentIdx = customIds.indexOf(normalized);
+    QString fallbackId = (currentIdx > 0) ? customIds.at(currentIdx - 1) : customIds.at(1);
+
+    m_configStore.providers.remove(normalized);
+    m_webConfig.providerModes.remove(normalized);
+    if (m_configStore.providers.isEmpty() || !m_configStore.providers.contains(fallbackId))
+    {
+        fallbackId = orderedCustomAIProviderIds(m_configStore).first();
+        if (!m_configStore.providers.contains(fallbackId))
+        {
+            m_configStore.providers.insert(fallbackId, defaultAIConfigForProvider(fallbackId));
+        }
+    }
+
+    m_currentProvider = fallbackId;
+    rebuildProviderComboBoxes(fallbackId);
+    loadProviderConfig(fallbackId);
+    syncWebModeControlsForProvider(fallbackId);
+    refreshWebCapabilityStatus();
+    updateShortcutAndVisionUiState();
+    setTestStatus(QStringLiteral("已移除该自定义服务商，点击底部 OK / Save 后生效。"), QStringLiteral("info"));
+}
+
 void SettingsDialog::loadProviderConfig(const QString &provider)
 {
     const QString normalizedProvider = normalizedProviderName(provider);
@@ -2888,40 +2790,50 @@ void SettingsDialog::loadProviderConfig(const QString &provider)
 
     updateCustomProtocolUi(normalizedProvider, config.protocol);
     updateResetProviderButtonText(normalizedProvider);
+    updateCustomProviderActionButtons(normalizedProvider);
     m_baseUrlEdit->setText(config.baseUrl);
-    m_apiKeyEdit->setText(decryptedApiKey(config));
-    m_modelEdit->setText(config.model);
+    const QString apiKeyText = decryptedApiKey(config);
+    m_apiKeyEdit->setText(apiKeyText);
+    if (apiKeyText.isEmpty()
+        && config.apiKeyStorage == QStringLiteral("windows-dpapi")
+        && !config.apiKeyEncrypted.trimmed().isEmpty())
+    {
+        setTestStatus(
+            QStringLiteral("原设备加密的 API Key 无法在当前环境解密，请重新输入并保存。"),
+            QStringLiteral("warning"));
+    }
+    {
+        const QSignalBlocker blocker(m_modelComboBox);
+        m_modelComboBox->setEditText(config.model);
+    }
     m_pathEdit->setText(config.path);
     m_timeoutSpinBox->setValue(config.timeoutMs);
     m_temperatureSpinBox->setValue(config.temperature);
     m_maxTokensSpinBox->setValue(config.maxTokens);
     m_allowPlainApiKeyCheckBox->setChecked(config.allowPlainApiKey);
+    refreshModelSuggestionsAndFavoritesUi(true);
 }
 
 QString SettingsDialog::activeFormProtocol(const QString &provider) const
 {
-    const QString normalizedProvider = normalizedProviderName(provider);
-    if (normalizedProvider != QStringLiteral("custom"))
-    {
-        return defaultAIConfigForProvider(normalizedProvider).protocol;
-    }
-
-    const QString selectedProtocol = m_protocolComboBox->currentData().toString().trimmed();
+    const QString selectedProtocol = m_protocolComboBox != nullptr
+        ? m_protocolComboBox->currentData().toString().trimmed()
+        : QString();
     if (selectedProtocol == QStringLiteral("google-generative-language")
+        || selectedProtocol == QStringLiteral("anthropic-messages")
         || selectedProtocol == QStringLiteral("openai-compatible"))
     {
         return selectedProtocol;
     }
 
-    return QStringLiteral("openai-compatible");
+    return defaultAIConfigForProvider(normalizedProviderName(provider)).protocol;
 }
 
 void SettingsDialog::updateCustomProtocolUi(const QString &provider, const QString &protocol)
 {
-    const bool isCustom = normalizedProviderName(provider) == QStringLiteral("custom");
     if (m_protocolRowLabel != nullptr)
     {
-        m_protocolRowLabel->setVisible(isCustom);
+        m_protocolRowLabel->setVisible(true);
     }
     if (m_protocolComboBox == nullptr)
     {
@@ -2929,11 +2841,15 @@ void SettingsDialog::updateCustomProtocolUi(const QString &provider, const QStri
     }
 
     const QSignalBlocker blocker(m_protocolComboBox);
-    m_protocolComboBox->setVisible(isCustom);
-    const QString targetProtocol = isCustom
-        ? protocol.trimmed()
-        : defaultAIConfigForProvider(provider).protocol;
+    m_protocolComboBox->setVisible(true);
+    const QString targetProtocol = protocol.trimmed().isEmpty()
+        ? defaultAIConfigForProvider(provider).protocol
+        : protocol.trimmed();
     int index = m_protocolComboBox->findData(targetProtocol);
+    if (index < 0)
+    {
+        index = m_protocolComboBox->findData(defaultAIConfigForProvider(provider).protocol);
+    }
     if (index < 0)
     {
         index = m_protocolComboBox->findData(QStringLiteral("openai-compatible"));
@@ -2943,28 +2859,32 @@ void SettingsDialog::updateCustomProtocolUi(const QString &provider, const QStri
 
 void SettingsDialog::handleCustomProtocolChanged()
 {
-    if (m_currentProvider != QStringLiteral("custom"))
-    {
-        return;
-    }
-
     const QString protocol = activeFormProtocol(m_currentProvider);
     const QString currentPath = m_pathEdit->text().trimmed();
     const QString openAIDefaultPath = QStringLiteral("/chat/completions");
+    const QString anthropicDefaultPath = QStringLiteral("/v1/messages");
     const QString geminiDefaultPath = QStringLiteral("/v1beta/models/{model}:generateContent");
+    const bool isAnyDefaultPath = currentPath.isEmpty()
+        || currentPath == openAIDefaultPath
+        || currentPath == anthropicDefaultPath
+        || currentPath == geminiDefaultPath;
 
-    if (protocol == QStringLiteral("google-generative-language"))
+    if (isAnyDefaultPath)
     {
-        if (currentPath.isEmpty() || currentPath == openAIDefaultPath)
+        QString nextPath = openAIDefaultPath;
+        if (protocol == QStringLiteral("google-generative-language"))
+        {
+            nextPath = geminiDefaultPath;
+        }
+        else if (protocol == QStringLiteral("anthropic-messages"))
+        {
+            nextPath = anthropicDefaultPath;
+        }
+        if (currentPath != nextPath)
         {
             const QSignalBlocker pathBlocker(m_pathEdit);
-            m_pathEdit->setText(geminiDefaultPath);
+            m_pathEdit->setText(nextPath);
         }
-    }
-    else if (currentPath.isEmpty() || currentPath == geminiDefaultPath)
-    {
-        const QSignalBlocker pathBlocker(m_pathEdit);
-        m_pathEdit->setText(openAIDefaultPath);
     }
 
     const QString currentMode = WebCapabilityDetector::normalizedProviderMode(
@@ -2972,9 +2892,13 @@ void SettingsDialog::handleCustomProtocolChanged()
     const bool incompatibleGemini = (protocol == QStringLiteral("google-generative-language"))
         && currentMode != QStringLiteral("auto")
         && currentMode != QStringLiteral("gemini-grounding");
+    const bool incompatibleAnthropic = (protocol == QStringLiteral("anthropic-messages"))
+        && currentMode != QStringLiteral("auto")
+        && currentMode != QStringLiteral("anthropic-web-search");
     const bool incompatibleOpenAI = (protocol == QStringLiteral("openai-compatible"))
-        && currentMode == QStringLiteral("gemini-grounding");
-    if (incompatibleGemini || incompatibleOpenAI)
+        && (currentMode == QStringLiteral("gemini-grounding")
+            || currentMode == QStringLiteral("anthropic-web-search"));
+    if (incompatibleGemini || incompatibleAnthropic || incompatibleOpenAI)
     {
         m_webConfig.setModeForProvider(m_currentProvider, QStringLiteral("auto"));
         syncWebModeControlsForProvider(m_currentProvider);
@@ -2990,7 +2914,7 @@ void SettingsDialog::updateResetProviderButtonText(const QString &provider)
         return;
     }
 
-    const bool isCustom = normalizedProviderName(provider) == QStringLiteral("custom");
+    const bool isCustom = isCustomAIProviderId(provider);
     m_resetProviderButton->setText(isCustom
         ? QStringLiteral("清空当前配置")
         : QStringLiteral("恢复官方默认"));
@@ -2999,10 +2923,11 @@ void SettingsDialog::updateResetProviderButtonText(const QString &provider)
 void SettingsDialog::resetCurrentProviderConfig()
 {
     const QString provider = normalizedProviderName(m_providerComboBox->currentData().toString());
-    const bool isCustom = provider == QStringLiteral("custom");
+    const bool isCustom = isCustomAIProviderId(provider);
     const QString title = isCustom ? QStringLiteral("清空当前配置") : QStringLiteral("恢复官方默认");
     const QString prompt = isCustom
-        ? QStringLiteral("确定要清空 Custom 的 Base URL、API Key、Model 和 Path，并将接口协议与数值参数恢复默认吗？\n\n点击 Save 后才会正式保存。")
+        ? QStringLiteral("确定要清空 %1 的 Base URL、API Key、Model 和 Path，并将接口协议与数值参数恢复默认吗？\n\n点击 Save 后才会正式保存。")
+              .arg(providerDisplayLabel(provider))
         : QStringLiteral("确定要清空当前服务商的 API Key 和 Model，并将 Base URL、Path 与数值参数恢复为官方默认值吗？\n\n点击 Save 后才会正式保存。");
 
     const QMessageBox::StandardButton result = QMessageBox::question(
@@ -3021,6 +2946,10 @@ void SettingsDialog::resetCurrentProviderConfig()
         m_testProvider->cancel();
         m_testConnectionButton->setEnabled(true);
     }
+    if (m_modelFetcher && m_modelFetcher->isBusy())
+    {
+        m_modelFetcher->cancel();
+    }
     if (m_webTestManager && m_webTestManager->isBusy())
     {
         m_webTestManager->cancel();
@@ -3028,9 +2957,13 @@ void SettingsDialog::resetCurrentProviderConfig()
         m_webStatusLabel->setText(QStringLiteral("联网测试已取消。"));
     }
 
+    const QString preservedDisplayName = isCustom
+        ? m_configStore.providers.value(provider).displayName
+        : QString();
     AIConfig resetConfig = defaultAIConfigForProvider(provider);
     if (isCustom)
     {
+        resetConfig.displayName = preservedDisplayName;
         resetConfig.path.clear();
     }
 
@@ -3061,6 +2994,10 @@ void SettingsDialog::switchProvider(const QString &provider)
         m_testConnectionButton->setEnabled(true);
         setTestStatus(QStringLiteral("测试已取消。"), QStringLiteral("info"));
     }
+    if (m_modelFetcher && m_modelFetcher->isBusy())
+    {
+        m_modelFetcher->cancel();
+    }
 
     cacheCurrentProvider();
     cacheCurrentProviderWebMode();
@@ -3080,7 +3017,7 @@ AIConfig SettingsDialog::configFromForm(const QString &provider, QString *errorM
     config.provider = normalizedProvider;
     config.protocol = activeFormProtocol(normalizedProvider);
     config.baseUrl = m_baseUrlEdit->text().trimmed();
-    config.model = m_modelEdit->text().trimmed();
+    config.model = currentFormModelText();
     config.path = m_pathEdit->text().trimmed();
     config.timeoutMs = m_timeoutSpinBox->value();
     config.temperature = m_temperatureSpinBox->value();
@@ -3134,7 +3071,7 @@ AIConfig SettingsDialog::runtimeConfigFromForm(const QString &provider) const
     config.provider = normalizedProvider;
     config.protocol = activeFormProtocol(normalizedProvider);
     config.baseUrl = m_baseUrlEdit->text().trimmed();
-    config.model = m_modelEdit->text().trimmed();
+    config.model = currentFormModelText();
     config.path = m_pathEdit->text().trimmed();
     config.timeoutMs = m_timeoutSpinBox->value();
     config.maxTokens = m_maxTokensSpinBox->value();
@@ -3154,7 +3091,7 @@ AIConfig SettingsDialog::runtimeConfigFromForm(const QString &provider) const
     }
 
     config.stream = false;
-    config.temperature = 0.0;
+    config.temperature = m_temperatureSpinBox->value();
     return config;
 }
 
@@ -3244,6 +3181,392 @@ void SettingsDialog::setTestStatus(const QString &message, const QString &state)
     m_testStatusLabel->setProperty("status", state);
     m_testStatusLabel->style()->unpolish(m_testStatusLabel);
     m_testStatusLabel->style()->polish(m_testStatusLabel);
+}
+
+QString SettingsDialog::currentFormModelText() const
+{
+    return m_modelComboBox != nullptr ? m_modelComboBox->currentText().trimmed() : QString();
+}
+
+void SettingsDialog::refreshModelSuggestionsAndFavoritesUi(bool rebuildComboItems)
+{
+    const QString provider = m_currentProvider.trimmed().isEmpty()
+        ? normalizedProviderName(m_providerComboBox->currentData().toString())
+        : m_currentProvider;
+    const AIConfig config = m_configStore.providers.value(provider, defaultAIConfigForProvider(provider));
+    const QStringList favorites = sanitizeAIModelList(config.favoriteModels, MaxFavoriteAIModels);
+
+    if (m_modelCompleterModel != nullptr)
+    {
+        m_modelCompleterModel->setStringList(favorites);
+    }
+
+    if (rebuildComboItems && m_modelComboBox != nullptr)
+    {
+        const QString rawText = m_modelComboBox->currentText();
+        const QString trimmedText = rawText.trimmed();
+        {
+            const QSignalBlocker blocker(m_modelComboBox);
+            m_modelComboBox->clear();
+            m_modelComboBox->addItems(favorites);
+            const int favoriteIndex = trimmedText.isEmpty() ? -1 : favorites.indexOf(trimmedText);
+            if (favoriteIndex >= 0)
+            {
+                m_modelComboBox->setCurrentIndex(favoriteIndex);
+            }
+            else
+            {
+                m_modelComboBox->setCurrentIndex(-1);
+                m_modelComboBox->setEditText(rawText);
+            }
+            m_modelComboBox->setCompleter(m_modelCompleter);
+        }
+    }
+
+    if (m_modelComboBox != nullptr)
+    {
+        m_modelComboBox->setToolTip(favorites.isEmpty()
+            ? QStringLiteral("可直接手动输入模型 ID；收藏常用模型后可在此直接下拉切换（不包含未收藏缓存模型）。")
+            : QStringLiteral("已收藏 %1 个常用模型，点右侧箭头可直接切换，也可继续手动输入任意模型 ID。").arg(favorites.size()));
+    }
+
+    const QString currentModel = currentFormModelText();
+    const bool isFavorited = !currentModel.isEmpty() && favorites.contains(currentModel);
+    m_toggleFavoriteModelButton->setText(isFavorited ? QStringLiteral("★ 已收藏") : QStringLiteral("☆ 收藏"));
+
+    QString hint;
+    if (favorites.isEmpty())
+    {
+        hint = QStringLiteral("常用模型：暂未收藏（可点上方「☆ 收藏」或「获取 / 选择模型...」勾选常用模型；收藏后可在 Model 下拉框及桌宠右键菜单快切，未收藏模型不会混入下拉）。");
+    }
+    else
+    {
+        QStringList preview = favorites.mid(0, 4);
+        QString joined = preview.join(QStringLiteral("、"));
+        if (favorites.size() > 4)
+        {
+            joined += QStringLiteral(" 等共 %1 个").arg(favorites.size());
+        }
+        hint = QStringLiteral("已收藏常用模型（%1/%2，可在 Model 下拉框及桌宠右键二级菜单快切）：%3")
+            .arg(favorites.size())
+            .arg(MaxFavoriteAIModels)
+            .arg(joined);
+    }
+    if (!config.cachedModels.isEmpty())
+    {
+        hint += QStringLiteral("（上游已缓存 %1 个模型，未收藏项仅在「获取 / 选择模型...」中检索）").arg(config.cachedModels.size());
+    }
+    m_favoriteModelsHintLabel->setText(hint);
+}
+
+void SettingsDialog::toggleCurrentModelFavorite()
+{
+    const QString model = currentFormModelText();
+    if (model.isEmpty())
+    {
+        QMessageBox::information(
+            this,
+            QStringLiteral("收藏常用模型"),
+            QStringLiteral("请先在 Model 输入框中填写或选择一个模型名称。"));
+        return;
+    }
+
+    AIConfig config = m_configStore.providers.value(m_currentProvider, defaultAIConfigForProvider(m_currentProvider));
+    QStringList favorites = sanitizeAIModelList(config.favoriteModels, MaxFavoriteAIModels);
+    if (favorites.contains(model))
+    {
+        favorites.removeAll(model);
+    }
+    else
+    {
+        if (favorites.size() >= MaxFavoriteAIModels)
+        {
+            QMessageBox::information(
+                this,
+                QStringLiteral("收藏数量已达上限"),
+                QStringLiteral("每个服务商最多收藏 %1 个常用模型，请先在模型列表中取消不常用的模型。")
+                    .arg(MaxFavoriteAIModels));
+            return;
+        }
+        favorites.append(model);
+    }
+
+    config.favoriteModels = sanitizeAIModelList(favorites, MaxFavoriteAIModels);
+    m_configStore.providers.insert(m_currentProvider, config);
+    refreshModelSuggestionsAndFavoritesUi(true);
+}
+
+void SettingsDialog::openModelPickerDialog()
+{
+    if (!m_modelFetcher)
+    {
+        return;
+    }
+
+    if (m_modelFetcher->isBusy())
+    {
+        m_modelFetcher->cancel();
+    }
+
+    const QString provider = m_currentProvider.trimmed().isEmpty()
+        ? normalizedProviderName(m_providerComboBox->currentData().toString())
+        : m_currentProvider;
+    AIConfig storedConfig = m_configStore.providers.value(provider, defaultAIConfigForProvider(provider));
+    QStringList workingCached = sanitizeAIModelList(storedConfig.cachedModels, MaxCachedAIModels);
+    QStringList workingFavorites = sanitizeAIModelList(storedConfig.favoriteModels, MaxFavoriteAIModels);
+    const QString currentFormModel = currentFormModelText();
+
+    QDialog picker(this);
+    picker.setWindowTitle(QStringLiteral("获取与选择模型 - %1").arg(providerDisplayLabel(provider)));
+    picker.setModal(true);
+    picker.resize(540, 480);
+
+    auto *searchEdit = new QLineEdit(&picker);
+    searchEdit->setPlaceholderText(QStringLiteral("输入关键字实时筛选模型（如 claude / gemini / gpt / deepseek）"));
+
+    auto *refreshButton = new QPushButton(QStringLiteral("↻ 从上游刷新"), &picker);
+    auto *statusLabel = new QLabel(&picker);
+    statusLabel->setObjectName(QStringLiteral("HintLabel"));
+    statusLabel->setWordWrap(true);
+
+    auto *modelListWidget = new QListWidget(&picker);
+    modelListWidget->setSelectionMode(QAbstractItemView::SingleSelection);
+
+    auto *applyBothButton = new QPushButton(QStringLiteral("设为当前模型并应用收藏"), &picker);
+    applyBothButton->setDefault(true);
+    auto *applyFavoritesOnlyButton = new QPushButton(QStringLiteral("仅更新收藏列表"), &picker);
+    auto *cancelButton = new QPushButton(QStringLiteral("取消"), &picker);
+
+    auto *topLayout = new QHBoxLayout();
+    topLayout->setSpacing(8);
+    topLayout->addWidget(searchEdit, 1);
+    topLayout->addWidget(refreshButton);
+
+    auto *bottomLayout = new QHBoxLayout();
+    bottomLayout->setSpacing(8);
+    bottomLayout->addStretch();
+    bottomLayout->addWidget(applyFavoritesOnlyButton);
+    bottomLayout->addWidget(applyBothButton);
+    bottomLayout->addWidget(cancelButton);
+
+    auto *rootLayout = new QVBoxLayout(&picker);
+    rootLayout->setContentsMargins(16, 14, 16, 14);
+    rootLayout->setSpacing(10);
+    rootLayout->addLayout(topLayout);
+    rootLayout->addWidget(statusLabel);
+    rootLayout->addWidget(modelListWidget, 1);
+    rootLayout->addLayout(bottomLayout);
+
+    bool suppressItemChanged = false;
+    QString selectedModel = currentFormModel;
+
+    const auto updateStatusText = [&](const QString &overrideMsg = QString()) {
+        if (!overrideMsg.isEmpty())
+        {
+            statusLabel->setText(overrideMsg);
+            return;
+        }
+        const int totalCount = sanitizeAIModelList(
+            QStringList(workingFavorites) + workingCached,
+            MaxCachedAIModels + MaxFavoriteAIModels).size();
+        statusLabel->setText(QStringLiteral("共 %1 个已知模型（当前显示 %2 个）· 已勾选常用模型 %3 / %4 个（勾选框控制桌面右键快切列表）。")
+            .arg(totalCount)
+            .arg(modelListWidget->count())
+            .arg(workingFavorites.size())
+            .arg(MaxFavoriteAIModels));
+    };
+
+    const auto rebuildList = [&]() {
+        const QString filter = searchEdit->text().trimmed();
+        QStringList mergedRaw;
+        mergedRaw.append(workingFavorites);
+        if (!currentFormModel.isEmpty())
+        {
+            mergedRaw.append(currentFormModel);
+        }
+        mergedRaw.append(workingCached);
+        const QStringList allModels = sanitizeAIModelList(mergedRaw, MaxCachedAIModels + MaxFavoriteAIModels + 1);
+
+        if (QListWidgetItem *cur = modelListWidget->currentItem())
+        {
+            selectedModel = cur->data(Qt::UserRole).toString();
+        }
+
+        suppressItemChanged = true;
+        modelListWidget->clear();
+        QListWidgetItem *selectedItem = nullptr;
+        for (const QString &modelId : allModels)
+        {
+            if (!filter.isEmpty() && !modelId.contains(filter, Qt::CaseInsensitive))
+            {
+                continue;
+            }
+            auto *item = new QListWidgetItem(modelId, modelListWidget);
+            item->setData(Qt::UserRole, modelId);
+            item->setFlags(Qt::ItemIsEnabled | Qt::ItemIsSelectable | Qt::ItemIsUserCheckable);
+            item->setCheckState(workingFavorites.contains(modelId) ? Qt::Checked : Qt::Unchecked);
+            if (modelId == selectedModel)
+            {
+                selectedItem = item;
+            }
+        }
+        if (selectedItem != nullptr)
+        {
+            modelListWidget->setCurrentItem(selectedItem);
+        }
+        else if (modelListWidget->count() > 0)
+        {
+            modelListWidget->setCurrentRow(0);
+        }
+        suppressItemChanged = false;
+        updateStatusText();
+    };
+
+    enum class PickerAction
+    {
+        Cancel,
+        ApplyFavoritesOnly,
+        ApplyModelAndFavorites
+    };
+    PickerAction pickerAction = PickerAction::Cancel;
+
+    QObject::connect(searchEdit, &QLineEdit::textChanged, &picker, [&]() {
+        rebuildList();
+    });
+    QObject::connect(modelListWidget, &QListWidget::itemChanged, &picker, [&](QListWidgetItem *item) {
+        if (suppressItemChanged || item == nullptr)
+        {
+            return;
+        }
+        const QString modelId = item->data(Qt::UserRole).toString().trimmed();
+        if (modelId.isEmpty())
+        {
+            return;
+        }
+        const bool checked = (item->checkState() == Qt::Checked);
+        if (checked)
+        {
+            if (!workingFavorites.contains(modelId))
+            {
+                if (workingFavorites.size() >= MaxFavoriteAIModels)
+                {
+                    suppressItemChanged = true;
+                    item->setCheckState(Qt::Unchecked);
+                    suppressItemChanged = false;
+                    QMessageBox::information(
+                        &picker,
+                        QStringLiteral("常用模型收藏已满"),
+                        QStringLiteral("每个服务商最多收藏 %1 个常用模型，请先取消其他勾选项。").arg(MaxFavoriteAIModels));
+                    return;
+                }
+                workingFavorites.append(modelId);
+            }
+        }
+        else
+        {
+            workingFavorites.removeAll(modelId);
+        }
+        updateStatusText();
+    });
+
+    QObject::connect(modelListWidget, &QListWidget::itemDoubleClicked, &picker, [&](QListWidgetItem *item) {
+        if (item == nullptr)
+        {
+            return;
+        }
+        selectedModel = item->data(Qt::UserRole).toString().trimmed();
+        pickerAction = PickerAction::ApplyModelAndFavorites;
+        picker.accept();
+    });
+
+    QObject::connect(applyBothButton, &QPushButton::clicked, &picker, [&]() {
+        if (QListWidgetItem *cur = modelListWidget->currentItem())
+        {
+            selectedModel = cur->data(Qt::UserRole).toString().trimmed();
+        }
+        pickerAction = PickerAction::ApplyModelAndFavorites;
+        picker.accept();
+    });
+    QObject::connect(applyFavoritesOnlyButton, &QPushButton::clicked, &picker, [&]() {
+        pickerAction = PickerAction::ApplyFavoritesOnly;
+        picker.accept();
+    });
+    QObject::connect(cancelButton, &QPushButton::clicked, &picker, &QDialog::reject);
+
+    const auto startFetch = [&]() {
+        if (!m_modelFetcher)
+        {
+            return;
+        }
+        refreshButton->setEnabled(false);
+        statusLabel->setText(QStringLiteral("正在从上游拉取模型列表..."));
+        const AIConfig runtimeCfg = runtimeConfigFromForm(provider);
+        QPointer<QDialog> pickerGuard(&picker);
+        QPointer<SettingsDialog> selfGuard(this);
+        m_modelFetcher->fetchModels(runtimeCfg, [&, pickerGuard, selfGuard, provider](const AIModelFetchResult &result) {
+            if (pickerGuard.isNull() || selfGuard.isNull())
+            {
+                return;
+            }
+            refreshButton->setEnabled(true);
+            if (!result.success)
+            {
+                const QString errPrefix = result.httpStatus > 0
+                    ? QStringLiteral("拉取失败（HTTP %1）：").arg(result.httpStatus)
+                    : QStringLiteral("拉取失败：");
+                updateStatusText(errPrefix + result.errorMessage);
+                return;
+            }
+
+            workingCached = sanitizeAIModelList(result.models, MaxCachedAIModels);
+            AIConfig updated = m_configStore.providers.value(provider, defaultAIConfigForProvider(provider));
+            updated.cachedModels = workingCached;
+            m_configStore.providers.insert(provider, updated);
+
+            rebuildList();
+            const QString filterHint = result.filteredOutCount > 0
+                ? QStringLiteral("（已自动过滤 %1 个嵌入/语音/绘图等非对话模型）").arg(result.filteredOutCount)
+                : QString();
+            updateStatusText(QStringLiteral("已获取 %1 个可用模型%2 · 已勾选常用模型 %3 / %4 个。")
+                .arg(workingCached.size())
+                .arg(filterHint)
+                .arg(workingFavorites.size())
+                .arg(MaxFavoriteAIModels));
+        });
+    };
+
+    QObject::connect(refreshButton, &QPushButton::clicked, &picker, startFetch);
+    rebuildList();
+
+    if (workingCached.isEmpty()
+        && !m_baseUrlEdit->text().trimmed().isEmpty()
+        && !m_apiKeyEdit->text().trimmed().isEmpty())
+    {
+        QTimer::singleShot(0, &picker, startFetch);
+    }
+
+    const int execResult = picker.exec();
+    if (m_modelFetcher && m_modelFetcher->isBusy())
+    {
+        m_modelFetcher->cancel();
+    }
+
+    if (execResult == QDialog::Accepted && pickerAction != PickerAction::Cancel)
+    {
+        AIConfig updated = m_configStore.providers.value(provider, defaultAIConfigForProvider(provider));
+        updated.cachedModels = sanitizeAIModelList(workingCached, MaxCachedAIModels);
+        updated.favoriteModels = sanitizeAIModelList(workingFavorites, MaxFavoriteAIModels);
+        m_configStore.providers.insert(provider, updated);
+
+        if (pickerAction == PickerAction::ApplyModelAndFavorites && !selectedModel.isEmpty())
+        {
+            const QSignalBlocker blocker(m_modelComboBox);
+            m_modelComboBox->setEditText(selectedModel);
+        }
+    }
+
+    refreshModelSuggestionsAndFavoritesUi(true);
+    refreshWebCapabilityStatus();
 }
 
 void SettingsDialog::clearConversationHistory()
@@ -3674,39 +3997,6 @@ void SettingsDialog::clearAllLongTermMemories()
     m_memoryStatusLabel->setText(QStringLiteral("已清空全部长期记忆。"));
 }
 
-void SettingsDialog::reloadReminderList()
-{
-    m_reminderListWidget->clear();
-
-    const QString filter = m_reminderStatusFilterComboBox->currentData().toString();
-    const QVector<ReminderItem> reminders = sortedReminders(m_reminders);
-    for (const ReminderItem &item : reminders)
-    {
-        if (!reminderMatchesStatusFilter(item, filter))
-        {
-            continue;
-        }
-
-        auto *listItem = new QListWidgetItem(
-            QStringLiteral("%1  %2  %3  %4  %5")
-                .arg(reminderDisplayTime(item.remindAt), reminderStatusDisplayText(item.status), reminderRecurrenceDisplayText(item), item.title, item.originalText),
-            m_reminderListWidget);
-        listItem->setData(Qt::UserRole, item.id);
-        listItem->setData(Qt::UserRole + 1, reminderStatusToString(item.status));
-        listItem->setToolTip(item.originalText);
-    }
-
-    if (m_reminderListWidget->count() == 0)
-    {
-        m_reminderStatusLabel->setText(QStringLiteral("当前筛选条件下没有提醒。"));
-    }
-    else
-    {
-        m_reminderStatusLabel->setText(QStringLiteral("共 %1 条提醒。").arg(m_reminderListWidget->count()));
-    }
-    updateReminderActionButtons();
-}
-
 void SettingsDialog::reloadReminderSoundList(const QString &selectedSoundId)
 {
     const QString preferredSoundId = selectedSoundId.trimmed().isEmpty()
@@ -3757,154 +4047,11 @@ void SettingsDialog::updateReminderSoundButtons()
     m_testReminderSoundButton->setEnabled(hasSound);
 }
 
-void SettingsDialog::updateReminderActionButtons()
-{
-    QListWidgetItem *item = m_reminderListWidget->currentItem();
-    const bool selectedPending = item != nullptr
-        && item->data(Qt::UserRole + 1).toString() == QStringLiteral("pending");
-    m_cancelReminderButton->setEnabled(selectedPending);
-    m_editReminderButton->setEnabled(selectedPending);
-    m_clearFinishedRemindersButton->setEnabled(hasPrunableFinishedReminders(m_reminders, ReminderHistoryRetentionDays));
-}
-
-void SettingsDialog::cancelSelectedReminder()
-{
-    QListWidgetItem *item = m_reminderListWidget->currentItem();
-    if (item == nullptr)
-    {
-        return;
-    }
-
-    const QString reminderId = item->data(Qt::UserRole).toString();
-    const QMessageBox::StandardButton result = QMessageBox::question(
-        this,
-        QStringLiteral("取消提醒"),
-        QStringLiteral("确定要取消这条提醒吗？记录会保留为 canceled，不会物理删除。"));
-    if (result != QMessageBox::Yes)
-    {
-        return;
-    }
-
-    QString errorMessage;
-    if (!m_cancelReminder || !m_cancelReminder(reminderId, &errorMessage))
-    {
-        QMessageBox::warning(
-            this,
-            QStringLiteral("取消提醒失败"),
-            errorMessage.isEmpty() ? QStringLiteral("没有找到可取消的提醒。") : errorMessage);
-        return;
-    }
-
-    for (ReminderItem &reminder : m_reminders)
-    {
-        if (reminder.id == reminderId)
-        {
-            reminder.status = ReminderStatus::Canceled;
-            reminder.finishedAt = QDateTime::currentDateTime();
-            break;
-        }
-    }
-    reloadReminderList();
-    m_reminderStatusLabel->setText(QStringLiteral("已取消提醒：%1").arg(reminderId));
-}
-
-void SettingsDialog::editSelectedReminder()
-{
-    QListWidgetItem *item = m_reminderListWidget->currentItem();
-    if (item == nullptr)
-    {
-        return;
-    }
-
-    const QString reminderId = item->data(Qt::UserRole).toString();
-    const ReminderItem *reminder = findReminderById(m_reminders, reminderId);
-    if (reminder == nullptr || reminder->status != ReminderStatus::Pending)
-    {
-        QMessageBox::information(
-            this,
-            QStringLiteral("编辑提醒"),
-            QStringLiteral("只能编辑待提醒事项。"));
-        return;
-    }
-
-    ReminderEditDialog dialog(*reminder, this);
-    if (dialog.exec() != QDialog::Accepted)
-    {
-        return;
-    }
-
-    ReminderItem updatedReminder;
-    QString errorMessage;
-    if (!m_updateReminder
-        || !m_updateReminder(reminderId, dialog.title(), dialog.remindAt(), dialog.recurrence(), &updatedReminder, &errorMessage))
-    {
-        QMessageBox::warning(
-            this,
-            QStringLiteral("编辑提醒失败"),
-            errorMessage.isEmpty() ? QStringLiteral("编辑提醒失败。") : errorMessage);
-        return;
-    }
-
-    for (ReminderItem &existingReminder : m_reminders)
-    {
-        if (existingReminder.id == reminderId)
-        {
-            existingReminder = updatedReminder;
-            break;
-        }
-    }
-
-    reloadReminderList();
-    m_reminderStatusLabel->setText(QStringLiteral("已更新提醒：%1").arg(updatedReminder.id));
-}
-
-void SettingsDialog::clearFinishedReminders()
-{
-    if (!hasPrunableFinishedReminders(m_reminders, ReminderHistoryRetentionDays))
-    {
-        m_reminderStatusLabel->setText(QStringLiteral("没有可清理的20天前历史提醒。"));
-        return;
-    }
-
-    const QMessageBox::StandardButton result = QMessageBox::warning(
-        this,
-        QStringLiteral("清理提醒历史"),
-        QStringLiteral("确定要清理20天前的已触发和已取消提醒记录吗？\n\n最近20天历史会保留，待提醒事项不会被删除。"),
-        QMessageBox::Yes | QMessageBox::Cancel,
-        QMessageBox::Cancel);
-    if (result != QMessageBox::Yes)
-    {
-        return;
-    }
-
-    QString errorMessage;
-    if (!m_clearFinishedReminders || !m_clearFinishedReminders(&errorMessage))
-    {
-        QMessageBox::warning(
-            this,
-            QStringLiteral("清理提醒历史失败"),
-            errorMessage.isEmpty() ? QStringLiteral("清理提醒历史失败。") : errorMessage);
-        return;
-    }
-
-    for (int index = m_reminders.size() - 1; index >= 0; --index)
-    {
-        if (isFinishedReminder(m_reminders.at(index))
-            && reminderFinishedReferenceTime(m_reminders.at(index)) < QDateTime::currentDateTime().addDays(-ReminderHistoryRetentionDays))
-        {
-            m_reminders.removeAt(index);
-        }
-    }
-
-    reloadReminderList();
-    m_reminderStatusLabel->setText(QStringLiteral("已清理20天前提醒历史。"));
-}
-
 void SettingsDialog::importReminderSound()
 {
     const QString filePath = QFileDialog::getOpenFileName(
         this,
-        QStringLiteral("导入提醒音效"),
+        QStringLiteral("导入通知音效"),
         QString(),
         QStringLiteral("Wave 音频 (*.wav)"));
     if (filePath.isEmpty())
@@ -3940,13 +4087,13 @@ void SettingsDialog::deleteSelectedReminderSound()
         QMessageBox::information(
             this,
             QStringLiteral("不能删除内置音效"),
-            QStringLiteral("内置提醒音效作为默认资源保留，不能在设置页删除。"));
+            QStringLiteral("内置通知音效作为默认资源保留，不能在设置页删除。"));
         return;
     }
 
     const QMessageBox::StandardButton result = QMessageBox::warning(
         this,
-        QStringLiteral("删除提醒音效"),
+        QStringLiteral("删除通知音效"),
         QStringLiteral("确定要删除用户音效 \"%1\" 吗？\n\n这会删除用户音效文件，操作不可恢复。").arg(soundId),
         QMessageBox::Yes | QMessageBox::Cancel,
         QMessageBox::Cancel);
@@ -4080,26 +4227,17 @@ void SettingsDialog::deleteSelectedCharacter()
     m_characterStatusLabel->setText(QStringLiteral("已删除角色：%1").arg(characterId));
 }
 
-void SettingsDialog::importCharacterFolder()
+bool SettingsDialog::importValidatedCharacterDirectory(
+    const QString &resolvedSourceDir,
+    const CharacterPackageValidationResult &validation)
 {
-    const QString directoryPath = QFileDialog::getExistingDirectory(
-        this,
-        QStringLiteral("选择角色文件夹"),
-        QString(),
-        QFileDialog::ShowDirsOnly | QFileDialog::DontResolveSymlinks);
-    if (directoryPath.isEmpty())
-    {
-        return;
-    }
-
-    CharacterPackageValidationResult validation = CharacterPackageRepository::validatePackageDirectoryWithDetails(directoryPath);
     if (!validation.valid)
     {
         QMessageBox::warning(
             this,
             QStringLiteral("角色导入失败"),
             QStringLiteral("角色包验证未通过：\n") + validation.errorMessage);
-        return;
+        return false;
     }
 
     const QString characterId = validation.characterId;
@@ -4110,12 +4248,12 @@ void SettingsDialog::importCharacterFolder()
             this,
             QStringLiteral("角色导入失败"),
             QStringLiteral("角色 id 与内置角色重复，不能覆盖内置角色。\n请修改角色包 id 或文件夹名后再导入。"));
-        return;
+        return false;
     }
 
     bool overwrite = false;
     const bool sourceIsExistingUserPackage =
-        QDir::cleanPath(directoryPath) == QDir::cleanPath(CharacterPackageRepository::userPackagePath(characterId));
+        QDir::cleanPath(resolvedSourceDir) == QDir::cleanPath(CharacterPackageRepository::userPackagePath(characterId));
     if (CharacterPackageRepository::hasUserPackage(characterId) && !sourceIsExistingUserPackage)
     {
         const QMessageBox::StandardButton result = QMessageBox::question(
@@ -4126,7 +4264,7 @@ void SettingsDialog::importCharacterFolder()
             QMessageBox::Cancel);
         if (result != QMessageBox::Yes)
         {
-            return;
+            return false;
         }
 
         overwrite = true;
@@ -4142,29 +4280,86 @@ void SettingsDialog::importCharacterFolder()
             QMessageBox::Cancel);
         if (result != QMessageBox::Yes)
         {
-            return;
+            return false;
         }
     }
 
     if (!confirmLeaveUnsavedCharacterPersonaDraft(QStringLiteral("导入角色")))
     {
-        return;
+        return false;
     }
 
     QString errorMessage;
     QString importedCharacterId;
-    if (!CharacterPackageRepository::importPackageDirectory(directoryPath, overwrite, &importedCharacterId, &errorMessage))
+    if (!CharacterPackageRepository::importPackageDirectory(resolvedSourceDir, overwrite, &importedCharacterId, &errorMessage))
     {
         QMessageBox::warning(
             this,
             QStringLiteral("角色导入失败"),
-            errorMessage.isEmpty() ? QStringLiteral("复制角色文件夹失败。") : errorMessage);
-        return;
+            errorMessage.isEmpty() ? QStringLiteral("导入角色包失败。") : errorMessage);
+        return false;
     }
 
     reloadCharacterList(importedCharacterId);
     loadSelectedCharacterPersona();
     m_characterStatusLabel->setText(QStringLiteral("已导入角色：%1").arg(displayName.isEmpty() ? importedCharacterId : displayName));
+    return true;
+}
+
+void SettingsDialog::importCharacterArchive()
+{
+    const QString archivePath = QFileDialog::getOpenFileName(
+        this,
+        QStringLiteral("选择角色包压缩文件"),
+        QString(),
+        QStringLiteral("角色包压缩文件 (*.zip)"));
+    if (archivePath.isEmpty())
+    {
+        return;
+    }
+
+    const PreparedCharacterArchive prepared = CharacterPackageRepository::preparePackageArchive(archivePath);
+    if (!prepared.validation.valid)
+    {
+        QMessageBox::warning(
+            this,
+            QStringLiteral("角色压缩包导入失败"),
+            QStringLiteral("角色包验证未通过：\n")
+                + (prepared.validation.errorMessage.isEmpty()
+                    ? QStringLiteral("压缩包无效。")
+                    : prepared.validation.errorMessage));
+        return;
+    }
+
+    importValidatedCharacterDirectory(prepared.resolvedPackagePath, prepared.validation);
+}
+
+void SettingsDialog::importCharacterFolder()
+{
+    const QString directoryPath = QFileDialog::getExistingDirectory(
+        this,
+        QStringLiteral("选择角色文件夹"),
+        QString(),
+        QFileDialog::ShowDirsOnly | QFileDialog::DontResolveSymlinks);
+    if (directoryPath.isEmpty())
+    {
+        return;
+    }
+
+    QString resolvedDirectoryPath;
+    QString resolveError;
+    if (!CharacterPackageRepository::resolvePackageDirectory(directoryPath, &resolvedDirectoryPath, &resolveError))
+    {
+        QMessageBox::warning(
+            this,
+            QStringLiteral("角色导入失败"),
+            QStringLiteral("角色包验证未通过：\n") + resolveError);
+        return;
+    }
+
+    const CharacterPackageValidationResult validation =
+        CharacterPackageRepository::validatePackageDirectoryWithDetails(resolvedDirectoryPath);
+    importValidatedCharacterDirectory(resolvedDirectoryPath, validation);
 }
 
 void SettingsDialog::exportSelectedCharacter()
@@ -4355,7 +4550,7 @@ bool SettingsDialog::saveSelectedCharacterPersona(bool showSuccessStatus)
 
     const QString storageDescription = m_loadedPersonaIsUserPackage
         ? QStringLiteral("将原子更新用户角色包 %1 的 character.json 中的 persona 字段（保留其余配置字段），并清理同 ID 覆盖层条目。").arg(characterId)
-        : QStringLiteral("内置角色包目录保持只读；自定义人设将写入用户配置目录的 character_personas.json 覆盖层。");
+        : QStringLiteral("内置角色包目录保持只读；自定义人设将保存在主配置文件 app_config.json 的 characterPersonas 覆盖层中。");
     const QString emptyActionHint = draftText.isEmpty()
         ? QStringLiteral("\n\n当前编辑框为空，保存后将清除自定义人设并回退默认人设。")
         : QString();
@@ -4771,6 +4966,164 @@ void SettingsDialog::handleUninstallAgentHook(AgentHookTarget target)
         okMsg += QStringLiteral("（已备份：%1）").arg(QFileInfo(op.backupPath).fileName());
     }
     setAgentHookActionStatus(okMsg, QStringLiteral("success"));
+}
+
+void SettingsDialog::cleanupAllExternalMountsAndStartup()
+{
+    const QString expectedBridge = AgentHookManager::defaultBridgeExecutablePath();
+    const AgentHookTarget targets[] = {
+        AgentHookTarget::Codex,
+        AgentHookTarget::Antigravity,
+        AgentHookTarget::Dsh,
+    };
+
+    QVector<AgentHookTarget> mountedTargets;
+    QStringList mountedLines;
+    QStringList invalidLines;
+
+    for (const AgentHookTarget target : targets)
+    {
+        const AgentHookStatus status = AgentHookManager::inspect(target, expectedBridge);
+        const QString name = AgentHookManager::targetDisplayName(target);
+        if (status.state == AgentHookInstallState::Installed
+            || status.state == AgentHookInstallState::PathMismatch)
+        {
+            mountedTargets.append(target);
+            const QString pathsText = (target == AgentHookTarget::Dsh && !status.targetConfigPaths.isEmpty())
+                ? status.targetConfigPaths.join(QStringLiteral("；"))
+                : status.configPath;
+            mountedLines.append(QStringLiteral("%1（%2）").arg(name, pathsText));
+        }
+        else if (status.state == AgentHookInstallState::ConfigInvalid)
+        {
+            invalidLines.append(QStringLiteral("%1（%2）").arg(name, status.configPath));
+        }
+    }
+
+    const bool startupRegistryEnabled = StartupManager::isLaunchAtStartupEnabled();
+    const bool startupUiChecked = m_launchAtStartupCheckBox->isChecked();
+    if (mountedTargets.isEmpty() && !startupRegistryEnabled && !startupUiChecked)
+    {
+        if (!invalidLines.isEmpty())
+        {
+            const QString skipMsg = QStringLiteral("未检测到可自动清理的挂载与开机自启；以下配置格式异常已按安全策略跳过：\n  - %1")
+                .arg(invalidLines.join(QStringLiteral("\n  - ")));
+            setAgentHookActionStatus(QStringLiteral("存在格式异常配置，已安全跳过自动修改。"), QStringLiteral("error"));
+            QMessageBox::warning(this, QStringLiteral("无需清理"), skipMsg);
+            return;
+        }
+
+        setAgentHookActionStatus(QStringLiteral("当前未检测到外部 Agent 挂载或开机自启，无需清理。"), QStringLiteral("info"));
+        QMessageBox::information(
+            this,
+            QStringLiteral("无需清理"),
+            QStringLiteral("当前未检测到任何已挂载的外部 Agent 配置，且开机自启动处于关闭状态。"));
+        return;
+    }
+
+    QStringList itemLines;
+    for (const QString &line : mountedLines)
+    {
+        itemLines.append(QStringLiteral("解除外部联动挂载：") + line);
+    }
+    if (startupRegistryEnabled || startupUiChecked)
+    {
+        itemLines.append(QStringLiteral("移除 Windows 开机自启动项（HKCU\\...\\Run\\%1）")
+            .arg(StartupManager::startupEntryName()));
+    }
+
+    QString confirmText = QStringLiteral(
+        "确定要一键清理以下外部残留项吗？\n\n  - %1\n\n"
+        "安全说明：解除外部挂载前会先创建 .bak 备份并保留其他非本桌宠配置；完成后可直接移动或删除便携版文件夹。")
+        .arg(itemLines.join(QStringLiteral("\n  - ")));
+    if (!invalidLines.isEmpty())
+    {
+        confirmText += QStringLiteral("\n\n注意：以下配置当前不是合法格式，为避免破坏你的既有配置将跳过修改：\n  - %1")
+            .arg(invalidLines.join(QStringLiteral("\n  - ")));
+    }
+
+    if (QMessageBox::question(
+            this,
+            QStringLiteral("确认一键清理外部挂载与自启"),
+            confirmText,
+            QMessageBox::Yes | QMessageBox::Cancel,
+            QMessageBox::Cancel) != QMessageBox::Yes)
+    {
+        return;
+    }
+
+    int cleanedHookCount = 0;
+    QStringList backups;
+    QStringList failures;
+
+    for (const AgentHookTarget target : mountedTargets)
+    {
+        const AgentHookOperationResult op = AgentHookManager::uninstall(target);
+        if (op.success)
+        {
+            ++cleanedHookCount;
+            if (!op.backupPath.isEmpty())
+            {
+                backups.append(QFileInfo(op.backupPath).fileName());
+            }
+        }
+        else
+        {
+            failures.append(QStringLiteral("%1：%2")
+                .arg(AgentHookManager::targetDisplayName(target), op.message));
+        }
+    }
+
+    bool startupCleaned = false;
+    if (startupRegistryEnabled || startupUiChecked)
+    {
+        QString startupError;
+        if (StartupManager::setLaunchAtStartupEnabled(false, &startupError))
+        {
+            startupCleaned = true;
+            {
+                const QSignalBlocker blocker(m_launchAtStartupCheckBox);
+                m_launchAtStartupCheckBox->setChecked(false);
+            }
+            // 同步更新初始快照，防止后续点击 Save 回写或点 Cancel 误提示未保存修改
+            m_appConfig.launchAtStartup = false;
+            m_initialAppConfig.launchAtStartup = false;
+        }
+        else
+        {
+            failures.append(QStringLiteral("关闭开机自启动：%1")
+                .arg(startupError.isEmpty() ? QStringLiteral("注册表写入失败") : startupError));
+        }
+    }
+
+    refreshAgentHookStatuses();
+
+    if (!failures.isEmpty())
+    {
+        const QString errMsg = QStringLiteral("部分清理操作未完成：\n  - %1")
+            .arg(failures.join(QStringLiteral("\n  - ")));
+        setAgentHookActionStatus(QStringLiteral("一键清理部分失败，请检查详情。"), QStringLiteral("error"));
+        QMessageBox::warning(this, QStringLiteral("清理部分完成"), errMsg);
+        return;
+    }
+
+    QStringList summaryParts;
+    if (cleanedHookCount > 0)
+    {
+        summaryParts.append(QStringLiteral("已解除 %1 项外部 Agent 挂载").arg(cleanedHookCount));
+    }
+    if (startupCleaned)
+    {
+        summaryParts.append(QStringLiteral("已关闭开机自启"));
+    }
+    QString summary = summaryParts.join(QStringLiteral("，")) + QStringLiteral("。");
+    if (!backups.isEmpty())
+    {
+        summary += QStringLiteral("（已备份：%1）").arg(backups.join(QStringLiteral("、")));
+    }
+
+    setAgentHookActionStatus(summary, QStringLiteral("success"));
+    QMessageBox::information(this, QStringLiteral("清理完成"), summary);
 }
 
 void SettingsDialog::openAgentTemplatesDirectory()
