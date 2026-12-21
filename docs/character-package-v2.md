@@ -121,3 +121,38 @@ v1 仍只支持 PNG，不会因新增后端改变原素材、FPS 或路径配置
 固定透明边距容纳最大变换，气泡和胶囊使用稳定内容锚点；点击/摸头逆变换，隐藏停止装饰时钟，恢复不补播过期效果。完整原创几何示例见 examples/character_effects，白子示范不含虚构闭眼素材。
 
 导入预检：清单 ≤1MiB、≤64 状态、包 ≤1GiB、≤20000 项、≤16 层目录；禁止符号链接/Junction。视频校验包括采样到块映射及完整采样范围。作者工具可完整离线解码后导出，详见 character-studio.md。
+
+## 可选多部位触摸分区（touchZones）
+
+为支持等身或细分体型角色包的分区点击互动，可在 `character.json` 顶层声明可选的 `touchZones` 对象，并在 `dialogues` 下搭配可选的 `tapChest`、`tapWaist`、`tapLegs` 台词数组：
+
+```json
+{
+  "touchZones": {
+    "headRatio": 0.21,
+    "chestRatio": 0.38,
+    "waistRatio": 0.54,
+    "bodyMinX": 0.33,
+    "bodyMaxX": 0.67
+  },
+  "dialogues": {
+    "headpat": ["..."],
+    "tap": ["..."],
+    "tapChest": ["..."],
+    "tapWaist": ["..."],
+    "tapLegs": ["..."]
+  }
+}
+```
+
+| 字段 | 默认值 / 含义 |
+| --- | --- |
+| `headRatio` | 默认 `0.36`；可见包围盒顶部至该比例高度内判定为 `Head`（触发 `headpat`） |
+| `chestRatio` | 可选（大于 `headRatio` 时启用胸部划分）；处于 `[bodyMinX, bodyMaxX]` 且 `headRatio ≤ y < chestRatio` 判定为 `Chest`（触发 `tapChest`） |
+| `waistRatio` | 可选（大于 `chestRatio` 时启用腰/腿划分）；处于 `[bodyMinX, bodyMaxX]` 且 `chestRatio ≤ y < waistRatio` 判定为 `Waist`（触发 `tapWaist`），`y ≥ waistRatio` 判定为 `Legs`（触发 `tapLegs`） |
+| `bodyMinX` / `bodyMaxX` | 默认 `0.0` / `1.0`；水平躯干判定范围，范围外（如翼尾、长发外伸区）判定为通用 `Body`（触发 `tap`） |
+
+向后兼容与回退规则：
+- 未声明 `touchZones` 的旧版 v1/v2 角色包维持原行为（顶部 `0.36` 判定为摸头，其余区域为 `Body`）。
+- 当 `tapChest`、`tapWaist` 或 `tapLegs` 未配置或为空时，优先回退至包内 `dialogues.tap`；若包内 `tap` 亦为空，则回退至内置默认 `Tap` 台词。
+- 不支持 `touchZones` 的旧版主程序（如 `v0.5.0`）会忽略未知字段，动画与基础互动不受影响。

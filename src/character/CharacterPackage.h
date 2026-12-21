@@ -11,6 +11,9 @@ inline constexpr int CharacterDialogueMaxLinesPerGroup = 32;
 struct CharacterDialogues
 {
     QStringList tap;
+    QStringList tapChest;
+    QStringList tapWaist;
+    QStringList tapLegs;
     QStringList headpat;
     QStringList dragDrop;
     QStringList greetMorning;
@@ -56,6 +59,20 @@ struct CharacterBubble
     double offsetY = -8.0;
 };
 
+struct CharacterTouchZones
+{
+    double headRatio = 0.36;
+    double chestRatio = 0.0;
+    double waistRatio = 0.0;
+    double bodyMinX = 0.0;
+    double bodyMaxX = 1.0;
+
+    bool hasSubBodyZones() const
+    {
+        return chestRatio > headRatio || waistRatio > qMax(headRatio, chestRatio);
+    }
+};
+
 struct CharacterEffectSpec
 {
     QStringList breathingStates;
@@ -89,6 +106,7 @@ public:
     QString persona;
     CharacterBase base;
     CharacterBubble bubble;
+    CharacterTouchZones touchZones;
     CharacterDialogues dialogues;
     CharacterEffectSpec effects;
     QMap<QString, CharacterState> states;

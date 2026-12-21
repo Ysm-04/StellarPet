@@ -168,6 +168,9 @@ CharacterDialogues parseOptionalDialogues(const QJsonObject &root)
 
     const QJsonObject dialoguesObject = dialoguesValue.toObject();
     dialogues.tap = parseDialogueGroup(dialoguesObject, QStringLiteral("tap"));
+    dialogues.tapChest = parseDialogueGroup(dialoguesObject, QStringLiteral("tapChest"));
+    dialogues.tapWaist = parseDialogueGroup(dialoguesObject, QStringLiteral("tapWaist"));
+    dialogues.tapLegs = parseDialogueGroup(dialoguesObject, QStringLiteral("tapLegs"));
     dialogues.headpat = parseDialogueGroup(dialoguesObject, QStringLiteral("headpat"));
     dialogues.dragDrop = parseDialogueGroup(dialoguesObject, QStringLiteral("dragDrop"));
     dialogues.greetMorning = parseDialogueGroup(dialoguesObject, QStringLiteral("greetMorning"));
@@ -181,6 +184,38 @@ CharacterDialogues parseOptionalDialogues(const QJsonObject &root)
     dialogues.agentNeedsInput = parseDialogueGroup(dialoguesObject, QStringLiteral("agentNeedsInput"));
     dialogues.agentError = parseDialogueGroup(dialoguesObject, QStringLiteral("agentError"));
     return dialogues;
+}
+
+CharacterTouchZones parseOptionalTouchZones(const QJsonObject &root)
+{
+    CharacterTouchZones zones;
+    const QJsonValue touchValue = root.value(QStringLiteral("touchZones"));
+    if (!touchValue.isObject())
+    {
+        return zones;
+    }
+
+    const QJsonObject obj = touchValue.toObject();
+    zones.headRatio = qBound(0.05, obj.value(QStringLiteral("headRatio")).toDouble(zones.headRatio), 0.85);
+    if (obj.value(QStringLiteral("chestRatio")).isDouble())
+    {
+        const double chest = qBound(0.0, obj.value(QStringLiteral("chestRatio")).toDouble(0.0), 0.95);
+        if (chest > zones.headRatio)
+        {
+            zones.chestRatio = chest;
+        }
+    }
+    if (obj.value(QStringLiteral("waistRatio")).isDouble())
+    {
+        const double waist = qBound(0.0, obj.value(QStringLiteral("waistRatio")).toDouble(0.0), 0.98);
+        if (waist > qMax(zones.headRatio, zones.chestRatio))
+        {
+            zones.waistRatio = waist;
+        }
+    }
+    zones.bodyMinX = qBound(0.0, obj.value(QStringLiteral("bodyMinX")).toDouble(0.0), 1.0);
+    zones.bodyMaxX = qBound(zones.bodyMinX, obj.value(QStringLiteral("bodyMaxX")).toDouble(1.0), 1.0);
+    return zones;
 }
 }
 
@@ -240,6 +275,7 @@ CharacterPackage CharacterPackageLoader::load(const QString &packagePath, QStrin
     package.persona = parseOptionalPersona(root);
     package.base = parseBase(root);
     package.bubble = parseBubble(root);
+    package.touchZones = parseOptionalTouchZones(root);
     package.dialogues = parseOptionalDialogues(root);
 
     if (package.id.isEmpty())

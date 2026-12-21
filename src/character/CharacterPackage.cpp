@@ -10,6 +10,9 @@ struct DialogueGroupAccessor
 
 const DialogueGroupAccessor DialogueGroupAccessors[] = {
     {"tap", &CharacterDialogues::tap},
+    {"tapChest", &CharacterDialogues::tapChest},
+    {"tapWaist", &CharacterDialogues::tapWaist},
+    {"tapLegs", &CharacterDialogues::tapLegs},
     {"headpat", &CharacterDialogues::headpat},
     {"dragDrop", &CharacterDialogues::dragDrop},
     {"greetMorning", &CharacterDialogues::greetMorning},

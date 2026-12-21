@@ -4097,15 +4097,16 @@ void PetWindow::triggerTouchInteraction(const QPoint &globalPos)
 
     const QPointF local = m_petView->sourcePoint(mapFromGlobal(globalPos));
     const QPointF stablePoint = local + m_petView->contentRect().topLeft() + frameGeometry().topLeft();
-    const PetTouchZone zone = CharacterDialogueProvider::classifyTouchZone(visiblePetGeometry(), stablePoint.toPoint());
+    const PetTouchZone zone = CharacterDialogueProvider::classifyTouchZone(
+        visiblePetGeometry(),
+        stablePoint.toPoint(),
+        m_characterPackage.touchZones);
     if (zone == PetTouchZone::None)
     {
         return;
     }
 
-    const CharacterDialogueScene scene = zone == PetTouchZone::Head
-        ? CharacterDialogueScene::Headpat
-        : CharacterDialogueScene::Tap;
+    const CharacterDialogueScene scene = CharacterDialogueProvider::sceneForTouchZone(zone);
     const QString line = m_dialogueProvider.pickLine(m_characterPackage.dialogues, scene);
     if (line.isEmpty())
     {

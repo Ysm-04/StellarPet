@@ -9,6 +9,12 @@ QString CharacterDialogueProvider::sceneKey(CharacterDialogueScene scene)
     {
     case CharacterDialogueScene::Tap:
         return QStringLiteral("tap");
+    case CharacterDialogueScene::TapChest:
+        return QStringLiteral("tapChest");
+    case CharacterDialogueScene::TapWaist:
+        return QStringLiteral("tapWaist");
+    case CharacterDialogueScene::TapLegs:
+        return QStringLiteral("tapLegs");
     case CharacterDialogueScene::Headpat:
         return QStringLiteral("headpat");
     case CharacterDialogueScene::DragDrop:
@@ -73,10 +79,78 @@ PetTouchZone CharacterDialogueProvider::classifyTouchZone(
         return PetTouchZone::None;
     }
 
-    const double clampedRatio = qBound(0.1, headRatio, 0.8);
+    const double clampedRatio = qBound(0.05, headRatio, 0.85);
     const double relativeY = static_cast<double>(point.y() - visibleRect.top())
         / static_cast<double>(visibleRect.height());
     return relativeY <= clampedRatio ? PetTouchZone::Head : PetTouchZone::Body;
+}
+
+PetTouchZone CharacterDialogueProvider::classifyTouchZone(
+    const QRect &visibleRect,
+    const QPoint &point,
+    const CharacterTouchZones &zones)
+{
+    if (!visibleRect.isValid()
+        || visibleRect.width() <= 0
+        || visibleRect.height() <= 0
+        || !visibleRect.contains(point))
+    {
+        return PetTouchZone::None;
+    }
+
+    const double relX = static_cast<double>(point.x() - visibleRect.left())
+        / static_cast<double>(visibleRect.width());
+    const double relY = static_cast<double>(point.y() - visibleRect.top())
+        / static_cast<double>(visibleRect.height());
+    const double headLimit = qBound(0.05, zones.headRatio, 0.85);
+    if (relY <= headLimit)
+    {
+        return PetTouchZone::Head;
+    }
+
+    if (!zones.hasSubBodyZones())
+    {
+        return PetTouchZone::Body;
+    }
+
+    const bool inTorsoX = (relX >= zones.bodyMinX && relX <= zones.bodyMaxX);
+    if (!inTorsoX)
+    {
+        return PetTouchZone::Body;
+    }
+
+    if (zones.chestRatio > headLimit && relY <= zones.chestRatio)
+    {
+        return PetTouchZone::Chest;
+    }
+
+    const double upperMid = qMax(headLimit, zones.chestRatio);
+    if (zones.waistRatio > upperMid && relY <= zones.waistRatio)
+    {
+        return PetTouchZone::Waist;
+    }
+
+    return PetTouchZone::Legs;
+}
+
+CharacterDialogueScene CharacterDialogueProvider::sceneForTouchZone(PetTouchZone zone)
+{
+    switch (zone)
+    {
+    case PetTouchZone::Head:
+        return CharacterDialogueScene::Headpat;
+    case PetTouchZone::Chest:
+        return CharacterDialogueScene::TapChest;
+    case PetTouchZone::Waist:
+        return CharacterDialogueScene::TapWaist;
+    case PetTouchZone::Legs:
+        return CharacterDialogueScene::TapLegs;
+    case PetTouchZone::None:
+    case PetTouchZone::Body:
+        break;
+    }
+
+    return CharacterDialogueScene::Tap;
 }
 
 bool CharacterDialogueProvider::isCooldownElapsed(qint64 lastTriggerMs, qint64 nowMs, qint64 cooldownMs)
@@ -99,6 +173,9 @@ QStringList CharacterDialogueProvider::builtInFallbackLines(CharacterDialogueSce
     switch (scene)
     {
     case CharacterDialogueScene::Tap:
+    case CharacterDialogueScene::TapChest:
+    case CharacterDialogueScene::TapWaist:
+    case CharacterDialogueScene::TapLegs:
         return {
             QStringLiteral("嗯？找我有事吗？双击我可以开始聊天哦。"),
             QStringLiteral("我在桌面这里陪着你呢，有需要随时叫我。"),
@@ -191,6 +268,16 @@ QStringList CharacterDialogueProvider::effectiveLines(
     if (!packageLines.isEmpty())
     {
         return packageLines;
+    }
+
+    if (scene == CharacterDialogueScene::TapChest
+        || scene == CharacterDialogueScene::TapWaist
+        || scene == CharacterDialogueScene::TapLegs)
+    {
+        if (!packageDialogues.tap.isEmpty())
+        {
+            return packageDialogues.tap;
+        }
     }
 
     return builtInFallbackLines(scene);

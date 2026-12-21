@@ -37,7 +37,7 @@
 
 #### 内置角色与可选扩展角色包（`character-packs`）
 
-Release 发布页随附 8 款可直接下载导入的 `schemaVersion: 2` 扩展角色包（支持下载 `.zip` 后直接拖到桌宠或设置页导入，版权信息见 [resources/readme/CREDITS.md](resources/readme/CREDITS.md)）：
+Release 发布页（[`character-packs`](https://github.com/Ysm-04/StellarPet/releases/tag/character-packs)）随附 **12 款**可直接下载导入的 `schemaVersion: 2` 扩展角色包（8 款常规 Q 版 + 4 款夏日特辑等身立绘，支持下载 `.zip` 后直接拖到桌宠或设置页导入，版权信息见 [resources/readme/CREDITS.md](resources/readme/CREDITS.md)）：
 
 | 内置 `claude`（Claude 娘） | `gemini` | `deepseek`（溟月 / 大肥鱼） | `gpt` | `grok` |
 | :---: | :---: | :---: | :---: | :---: |
@@ -46,6 +46,14 @@ Release 发布页随附 8 款可直接下载导入的 `schemaVersion: 2` 扩展�
 | `glm`（黑狐狸女仆） | `qwen`（国风千金） | `kimi`（月亮音乐女仆） | `doubao`（豆包娘） | — |
 | :---: | :---: | :---: | :---: | :---: |
 | <img src="resources/readme/glm-idle.png" width="110" alt="GLM 娘" /> | <img src="resources/readme/qwen-idle.png" width="110" alt="Qwen 娘" /> | <img src="resources/readme/kimi-idle.png" width="110" alt="Kimi 娘" /> | <img src="resources/readme/doubao-idle.png" width="110" alt="豆包娘" /> | 欢迎使用角色工坊自制导入 |
+
+**夏日特辑 · 等身立绘扩展包（4 款）**
+
+| `gpt-bikini`（GPT · 白龙夏装） | `claude-bikini`（Claude · 暖橘夏装） | `deepseek-bikini`（DeepSeek · 深海夏装） | `qwen-bikini`（Qwen · 国风夏装） |
+| :---: | :---: | :---: | :---: |
+| <img src="resources/readme/gpt-bikini-idle.png" width="115" alt="GPT 白龙夏装" /> | <img src="resources/readme/claude-bikini-idle.png" width="115" alt="Claude 暖橘夏装" /> | <img src="resources/readme/deepseek-bikini-idle.png" width="115" alt="DeepSeek 深海夏装" /> | <img src="resources/readme/qwen-bikini-idle.png" width="115" alt="Qwen 国风夏装" /> |
+
+> 夏日特辑采用 `640×960` 等身画布与 `base.scale: 1.1` 预设（在 `50%` 全局缩放下与常规 Q 版角色体量协调、切换无需调整缩放滑块），兼容 `v0.5.0+` 直接拖拽 `.zip` 导入；同时内置头/胸/腰/腿多部位触摸专属台词（`touchZones`，精细部位台词需 `v0.5.1+` 或最新源码构建支持，在 `v0.5.0` 下自动平滑回退为通用轻触台词）。
 - **13 组零 Token 离线微互动与温和关怀**
   - 点击、轻拍、双击、拖拽等微互动均走内置离线台词库（支持角色人设覆盖），零 Token 消耗。
   - 支持久坐关怀与深夜提醒：当检测到外部编程 Agent 正在忙碌时自动延后，待本轮收工再顺带弹出提醒；搭配本地提醒提示音与自定义 `.wav` 音效导入。
