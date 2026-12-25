@@ -215,6 +215,11 @@ CharacterTouchZones parseOptionalTouchZones(const QJsonObject &root)
     }
     zones.bodyMinX = qBound(0.0, obj.value(QStringLiteral("bodyMinX")).toDouble(0.0), 1.0);
     zones.bodyMaxX = qBound(zones.bodyMinX, obj.value(QStringLiteral("bodyMaxX")).toDouble(1.0), 1.0);
+    zones.headState = obj.value(QStringLiteral("headState")).toString().trimmed();
+    zones.chestState = obj.value(QStringLiteral("chestState")).toString().trimmed();
+    zones.waistState = obj.value(QStringLiteral("waistState")).toString().trimmed();
+    zones.legsState = obj.value(QStringLiteral("legsState")).toString().trimmed();
+    zones.bodyState = obj.value(QStringLiteral("bodyState")).toString().trimmed();
     return zones;
 }
 }

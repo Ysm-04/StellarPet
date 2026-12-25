@@ -270,6 +270,50 @@ void ChatBubble::updateAnchorPosition(const QPoint &anchorPosition)
     }
 }
 
+void ChatBubble::setAvoidRect(const QRect &avoidRect)
+{
+    if (m_avoidRect == avoidRect)
+    {
+        return;
+    }
+
+    m_avoidRect = avoidRect;
+    if (isVisible())
+    {
+        updatePosition();
+    }
+}
+
+void ChatBubble::setAlwaysOnTop(bool enabled)
+{
+    const bool currentlyOnTop = windowFlags().testFlag(Qt::WindowStaysOnTopHint);
+    if (currentlyOnTop == enabled)
+    {
+        return;
+    }
+
+    const bool wasVisible = isVisible();
+    Qt::WindowFlags flags = windowFlags();
+    if (enabled)
+    {
+        flags |= Qt::WindowStaysOnTopHint;
+    }
+    else
+    {
+        flags &= ~Qt::WindowStaysOnTopHint;
+    }
+
+    m_updatingWindowFlags = true;
+    setWindowFlags(flags);
+    m_updatingWindowFlags = false;
+    if (wasVisible)
+    {
+        updatePosition();
+        show();
+        raise();
+    }
+}
+
 void ChatBubble::resetAutoHideTimer()
 {
     if (isVisible() && m_autoHideDurationMs > 0)
@@ -297,6 +341,12 @@ bool ChatBubble::hasVisiblePriorityAtLeast(BubblePriority minimumPriority) const
 
 void ChatBubble::hideEvent(QHideEvent *event)
 {
+    if (m_updatingWindowFlags)
+    {
+        QWidget::hideEvent(event);
+        return;
+    }
+
     m_currentPriority = BubblePriority::MicroInteraction;
     QWidget::hideEvent(event);
 }
@@ -366,10 +416,15 @@ QSize ChatBubble::preferredBubbleSize(const QString &message, bool renderMarkdow
 
 void ChatBubble::updatePosition()
 {
+    constexpr int AvoidClearancePx = 8;
     int targetX = m_anchorPosition.x() - width() / 2;
     int targetY = m_anchorPosition.y() - height();
 
-    QScreen *screen = QGuiApplication::screenAt(m_anchorPosition);
+    QScreen *screen = m_avoidRect.isValid() ? QGuiApplication::screenAt(m_avoidRect.center()) : nullptr;
+    if (screen == nullptr)
+    {
+        screen = QGuiApplication::screenAt(m_anchorPosition);
+    }
     if (screen == nullptr)
     {
         screen = QGuiApplication::screenAt(frameGeometry().center());
@@ -389,6 +444,41 @@ void ChatBubble::updatePosition()
         const int minY = bounds.top() + ScreenEdgeMarginPx;
         const int maxY = qMax(minY, bounds.bottom() - height() - ScreenEdgeMarginPx + 1);
         targetY = qBound(minY, targetY, maxY);
+
+        if (m_avoidRect.isValid() && QRect(targetX, targetY, width(), height()).intersects(m_avoidRect))
+        {
+            const int leftSpace = m_avoidRect.left() - AvoidClearancePx - minX;
+            const int rightSpace = (bounds.right() - ScreenEdgeMarginPx + 1)
+                - (m_avoidRect.right() + 1 + AvoidClearancePx);
+            const int bottomSpace = (bounds.bottom() - ScreenEdgeMarginPx + 1)
+                - (m_avoidRect.bottom() + 1 + AvoidClearancePx);
+            const int sideY = qBound(minY, m_avoidRect.top() + 8, maxY);
+
+            if (rightSpace >= width() && (leftSpace < width() || rightSpace >= leftSpace))
+            {
+                targetX = qBound(minX, m_avoidRect.right() + 1 + AvoidClearancePx, maxX);
+                targetY = sideY;
+            }
+            else if (leftSpace >= width())
+            {
+                targetX = qBound(minX, m_avoidRect.left() - AvoidClearancePx - width(), maxX);
+                targetY = sideY;
+            }
+            else if (bottomSpace >= height())
+            {
+                targetY = qBound(minY, m_avoidRect.bottom() + 1 + AvoidClearancePx, maxY);
+            }
+            else if (rightSpace >= leftSpace)
+            {
+                targetX = qBound(minX, m_avoidRect.right() + 1 + AvoidClearancePx, maxX);
+                targetY = sideY;
+            }
+            else
+            {
+                targetX = qBound(minX, m_avoidRect.left() - AvoidClearancePx - width(), maxX);
+                targetY = sideY;
+            }
+        }
     }
 
     move(targetX, targetY);

@@ -104,7 +104,7 @@ int PetStateMachine::priorityOf(const QString &stateName) const
 {
     if (stateName == DragState)
     {
-        return 60;
+        return m_dragging ? 60 : 20;
     }
 
     if (stateName == ErrorState)

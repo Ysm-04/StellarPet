@@ -66,6 +66,11 @@ struct CharacterTouchZones
     double waistRatio = 0.0;
     double bodyMinX = 0.0;
     double bodyMaxX = 1.0;
+    QString headState;
+    QString chestState;
+    QString waistState;
+    QString legsState;
+    QString bodyState;
 
     bool hasSubBodyZones() const
     {

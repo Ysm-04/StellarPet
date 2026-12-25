@@ -39,6 +39,8 @@ public:
         int durationMs = 6000,
         BubblePriority priority = BubblePriority::AgentStatus);
     void updateAnchorPosition(const QPoint &anchorPosition);
+    void setAvoidRect(const QRect &avoidRect);
+    void setAlwaysOnTop(bool enabled);
     void resetAutoHideTimer();
     void hideBubble();
     BubblePriority currentPriority() const;
@@ -56,7 +58,9 @@ private:
     QTextBrowser *m_textBrowser = nullptr;
     QTimer m_hideTimer;
     QPoint m_anchorPosition;
+    QRect m_avoidRect;
     int m_autoHideDurationMs = 0;
+    bool m_updatingWindowFlags = false;
     BubblePriority m_currentPriority = BubblePriority::MicroInteraction;
     std::function<void(const QUrl &)> m_internalLinkCallback;
 };

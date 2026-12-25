@@ -354,9 +354,9 @@ PetWindow::PetWindow(QWidget *parent)
 
 PetWindow::PetWindow(QWidget *parent, const AppConfig &initialConfig)
     : QWidget(parent)
-    , m_agentStatusBar(std::make_unique<AgentStatusBar>())
+    , m_agentStatusBar(std::make_unique<AgentStatusBar>(this))
     , m_agentStatusServer(std::make_unique<AgentStatusServer>())
-    , m_chatBubble(std::make_unique<ChatBubble>())
+    , m_chatBubble(std::make_unique<ChatBubble>(this))
     , m_chatHistoryPanel(std::make_unique<ChatHistoryPanel>(this))
     , m_chatInputDialog(std::make_unique<ChatInputDialog>(MaxUserMessageLength, this))
     , m_conversationManager(std::make_unique<ConversationManager>())
@@ -607,6 +607,10 @@ PetWindow::~PetWindow()
     {
         m_agentStatusBar->hideAll();
     }
+    if (m_chatBubble)
+    {
+        m_chatBubble->hideBubble();
+    }
     if (m_longTermMemoryExtractor)
     {
         m_longTermMemoryExtractor->cancel();
@@ -698,7 +702,11 @@ void PetWindow::applyAppConfig(const AppConfig &config)
 
     if (effectsChanged && !characterChanged && !rebuildClips)
     {
-        m_petView->configureEffects(m_characterPackage.effects, m_appConfig.enableCharacterEffects, isLowPowerMode());
+        m_petView->configureEffects(
+            m_characterPackage.effects,
+            m_appConfig.enableCharacterEffects,
+            isLowPowerMode(),
+            animationTargetSize());
         m_petView->effects().setState(m_stateMachine.currentState());
         m_petView->effects().setPresented(isVisible());
         syncBadgeLogicalState();
@@ -765,6 +773,7 @@ void PetWindow::resumeAnimation()
 
 void PetWindow::showBubbleMessage(const QString &message, bool renderMarkdown)
 {
+    m_chatBubble->setAvoidRect(visiblePetGeometry());
     m_chatBubble->showMessage(
         message,
         bubbleAnchorPosition(),
@@ -777,6 +786,7 @@ void PetWindow::showBubbleMessage(const QString &message, bool renderMarkdown)
 void PetWindow::showPendingRequestBubble(const QString &message)
 {
     // The request callback replaces this message on completion, failure or cancellation.
+    m_chatBubble->setAvoidRect(visiblePetGeometry());
     m_chatBubble->showMessage(
         message,
         bubbleAnchorPosition(),
@@ -2573,6 +2583,7 @@ void PetWindow::flushStreamingBubble(bool finalUpdate)
         return;
     }
 
+    m_chatBubble->setAvoidRect(visiblePetGeometry());
     m_chatBubble->showMessage(
         m_streamingAssistantText,
         bubbleAnchorPosition(),
@@ -2958,7 +2969,7 @@ void PetWindow::mouseReleaseEvent(QMouseEvent *event)
         if (wasLeftPressed && m_appConfig.enableTouchInteraction && !isMicroInteractionBusy())
         {
             m_pendingTapGlobalPos = event->globalPosition().toPoint();
-            const int tapDelayMs = qBound(180, QApplication::doubleClickInterval() / 2, 260);
+            const int tapDelayMs = qBound(160, QApplication::doubleClickInterval() * 2 / 5, 220);
             m_pendingTapTimer.start(tapDelayMs);
         }
 
@@ -3322,11 +3333,15 @@ void PetWindow::buildAnimationClips()
     m_clipLastAccessSerial.clear();
     m_clipAccessSerial = 0;
     m_clips.clear();
-    m_petView->configureEffects(m_characterPackage.effects, m_appConfig.enableCharacterEffects, isLowPowerMode());
+    const QSize targetSize = animationTargetSize();
+    m_petView->configureEffects(
+        m_characterPackage.effects,
+        m_appConfig.enableCharacterEffects,
+        isLowPowerMode(),
+        targetSize);
     m_petView->effects().setPresented(isVisible());
 
     QSet<QString> availableStates;
-    const QSize targetSize = animationTargetSize();
     const bool loadFramesImmediately = !m_appConfig.enableLazyLoad;
     for (auto iterator = m_characterPackage.states.constBegin(); iterator != m_characterPackage.states.constEnd(); ++iterator)
     {
@@ -3374,6 +3389,8 @@ void PetWindow::addStateTestActions(QMenu *menu)
 
 void PetWindow::updateBubblePosition()
 {
+    const QRect visibleRect = visiblePetGeometry();
+    m_chatBubble->setAvoidRect(visibleRect);
     m_chatBubble->updateAnchorPosition(bubbleAnchorPosition());
     updateAgentStatusBarPosition();
 }
@@ -3391,7 +3408,20 @@ QPoint PetWindow::bubbleAnchorPosition() const
         content.left() + content.width() * base.anchorX + bubble.offsetX * scaleX,
         content.top() + content.height() * base.anchorY + bubble.offsetY * scaleY);
 
-    return frameGeometry().topLeft() + QPoint(qRound(localAnchor.x()), qRound(localAnchor.y()));
+    QPoint anchorGlobal = frameGeometry().topLeft() + QPoint(qRound(localAnchor.x()), qRound(localAnchor.y()));
+    if (m_petView != nullptr && !m_petView->pixmap().isNull())
+    {
+        const QRect visibleRect = visiblePetGeometry();
+        if (visibleRect.isValid())
+        {
+            const int maxSafeY = visibleRect.top() - 6;
+            if (anchorGlobal.y() > maxSafeY)
+            {
+                anchorGlobal.setY(maxSafeY);
+            }
+        }
+    }
+    return anchorGlobal;
 }
 
 QRect PetWindow::visiblePetGeometry() const
@@ -4042,6 +4072,7 @@ void PetWindow::showMicroInteractionMessage(const QString &message, int duration
         return;
     }
 
+    m_chatBubble->setAvoidRect(visiblePetGeometry());
     m_chatBubble->showMessage(
         trimmed,
         bubbleAnchorPosition(),
@@ -4068,6 +4099,7 @@ void PetWindow::showAgentFeedbackMessage(const QString &message, int durationMs)
     {
         m_chatBubble->hideBubble();
     }
+    m_chatBubble->setAvoidRect(visiblePetGeometry());
     m_chatBubble->showMessage(
         trimmed,
         bubbleAnchorPosition(),
@@ -4114,9 +4146,17 @@ void PetWindow::triggerTouchInteraction(const QPoint &globalPos)
     }
 
     m_lastTouchInteractionMs = nowMs;
-    if (m_clips.contains(QStringLiteral("happy")))
+    QString targetState = CharacterDialogueProvider::feedbackStateForTouchZone(
+        zone,
+        m_characterPackage.touchZones,
+        QStringLiteral("happy"));
+    if (!m_clips.contains(targetState))
     {
-        playResolvedState(m_stateMachine.requestState(QStringLiteral("happy"), StateRequestSource::Automatic), false);
+        targetState = QStringLiteral("happy");
+    }
+    if (m_clips.contains(targetState))
+    {
+        playResolvedState(m_stateMachine.requestState(targetState, StateRequestSource::Automatic), false);
     }
     showMicroInteractionMessage(line, 4500);
 }
@@ -4877,6 +4917,7 @@ void PetWindow::syncExternalAgentPresentation(
         QUrlQuery query;
         query.addQueryItem(QStringLiteral("key"), transitionSession->sessionKey);
         focusUrl.setQuery(query);
+        m_chatBubble->setAvoidRect(visiblePetGeometry());
         m_chatBubble->showActionableMessage(
             bubbleText,
             QStringLiteral("[切回窗口 ↗]"),
@@ -4932,7 +4973,7 @@ void PetWindow::setDisplayPixmap(const QPixmap &pixmap, bool centerWindow)
     {
         resize(m_petView->sizeHint());
     }
-    if (size() != previousSize)
+    if (size() != previousSize || (m_chatBubble && m_chatBubble->isVisible()))
     {
         updateBubblePosition();
     }
@@ -4990,5 +5031,14 @@ void PetWindow::setAlwaysOnTop(bool enabled)
     if (wasVisible)
     {
         show();
+    }
+
+    if (m_agentStatusBar)
+    {
+        m_agentStatusBar->setAlwaysOnTop(enabled);
+    }
+    if (m_chatBubble)
+    {
+        m_chatBubble->setAlwaysOnTop(enabled);
     }
 }

@@ -141,7 +141,7 @@ QScreen *screenForRect(const QRect &rect)
 }
 
 AgentStatusBar::AgentStatusBar(QWidget *parent)
-    : QWidget(parent), m_capsuleLayout(new QGridLayout(this)), m_detailPopup(std::make_unique<QWidget>())
+    : QWidget(parent), m_capsuleLayout(new QGridLayout(this)), m_detailPopup(std::make_unique<QWidget>(this))
 {
     setObjectName(QStringLiteral("AgentStatusBar"));
     setWindowTitle(QStringLiteral("Agent 联动状态"));
@@ -867,4 +867,50 @@ void AgentStatusBar::updateDetailPopupPosition()
     targetX = qBound(bounds.left() + 4, targetX, qMax(bounds.left() + 4, bounds.right() - popupSize.width() - 4));
     targetY = qBound(bounds.top() + 4, targetY, qMax(bounds.top() + 4, bounds.bottom() - popupSize.height() - 4));
     m_detailPopup->move(targetX, targetY);
+}
+
+void AgentStatusBar::setAlwaysOnTop(bool enabled)
+{
+    const bool currentlyOnTop = windowFlags().testFlag(Qt::WindowStaysOnTopHint);
+    if (currentlyOnTop != enabled)
+    {
+        const bool wasVisible = isVisible();
+        Qt::WindowFlags flags = windowFlags();
+        if (enabled)
+        {
+            flags |= Qt::WindowStaysOnTopHint;
+        }
+        else
+        {
+            flags &= ~Qt::WindowStaysOnTopHint;
+        }
+        setWindowFlags(flags);
+        if (wasVisible)
+        {
+            updatePosition();
+            show();
+            raise();
+        }
+    }
+
+    if (m_detailPopup && m_detailPopup->windowFlags().testFlag(Qt::WindowStaysOnTopHint) != enabled)
+    {
+        const bool popupVisible = m_detailPopup->isVisible();
+        Qt::WindowFlags popupFlags = m_detailPopup->windowFlags();
+        if (enabled)
+        {
+            popupFlags |= Qt::WindowStaysOnTopHint;
+        }
+        else
+        {
+            popupFlags &= ~Qt::WindowStaysOnTopHint;
+        }
+        m_detailPopup->setWindowFlags(popupFlags);
+        if (popupVisible)
+        {
+            updateDetailPopupPosition();
+            m_detailPopup->show();
+            m_detailPopup->raise();
+        }
+    }
 }

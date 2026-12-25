@@ -41,6 +41,7 @@ public:
     void setPinnedSources(const QStringList &sources, bool pinned);
     void setSessions(const QVector<AgentSessionSnapshot> &sessions, qint64 nowMs);
     void updateAnchorRect(const QRect &petVisibleRect);
+    void setAlwaysOnTop(bool enabled);
     void hideDetailPopup();
     void hideAll();
 

@@ -1,9 +1,9 @@
 #define AppName "StellarPet"
 #ifndef AppVersion
-#define AppVersion "0.5.0"
+#define AppVersion "0.5.1"
 #endif
 #ifndef SourceDir
-#define SourceDir "..\dist\StellarPet-0.5.0-windows-x64"
+#define SourceDir "..\dist\StellarPet-0.5.1-windows-x64"
 #endif
 #ifndef OutputDir
 #define OutputDir "..\dist\installer"

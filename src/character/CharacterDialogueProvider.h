@@ -59,6 +59,10 @@ public:
         const QPoint &point,
         const CharacterTouchZones &zones);
     static CharacterDialogueScene sceneForTouchZone(PetTouchZone zone);
+    static QString feedbackStateForTouchZone(
+        PetTouchZone zone,
+        const CharacterTouchZones &zones,
+        const QString &defaultState = QStringLiteral("happy"));
     static bool isCooldownElapsed(qint64 lastTriggerMs, qint64 nowMs, qint64 cooldownMs);
     static QStringList builtInFallbackLines(CharacterDialogueScene scene);
     static QStringList effectiveLines(const CharacterDialogues &packageDialogues, CharacterDialogueScene scene);

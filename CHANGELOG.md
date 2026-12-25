@@ -1,5 +1,22 @@
 # 更新记录
 
+## v0.5.1 — 2026-12-25
+
+### 多部位触摸分区、气泡防遮挡与渲染响应优化
+
+- **多部位触摸分区（`touchZones`）与差异化反馈动作**：
+  - `character.json` 新增可选顶层 `touchZones`（`headRatio`、`chestRatio`、`waistRatio`、`bodyMinX`、`bodyMaxX`）以及可选状态动作映射字段（`headState`、`chestState`、`waistState`、`legsState`、`bodyState`，留空或缺失默认回退 `"happy"`）；`dialogues` 新增可选 `tapChest` / `tapWaist` / `tapLegs` 细分台词组（为空时自动平滑回退至包内 `tap` 或内置默认台词）；
+  - `PetStateMachine` 区分物理拖拽与自动微互动优先级（物理拖拽保持最高 `60`，触摸触发 `drag` 害羞动画优先级为 `20`，避免抢占或阻塞外部 Agent 状态切换）。
+- **气泡防遮挡、贴顶智能避让与窗口层级修复**：
+  - 为 `ChatBubble` 与 `AgentStatusBar`（及其详情弹窗）绑定主窗口 `PetWindow` Win32 Owner 从属关系，并在 `setAlwaysOnTop()` 中同步置顶标志，彻底消除点击/拖拽桌宠转移焦点后气泡与角色交替覆盖的问题；
+  - `bubbleAnchorPosition()` 新增当前帧可见像素顶边（`visiblePetGeometry().top() - 6px`）防遮挡保护，并在同画布动画切帧期间实时跟随可见气泡；
+  - `ChatBubble::updatePosition()` 新增 `avoidRect` 碰撞检测与多显示器归属锁定：当桌宠贴近屏幕顶部导致上方空间不足时，自动将气泡避让至角色右/左侧（其次脚底），不再下压遮脸。
+- **渲染画质与点击手感优化**：
+  - `PetView` 眨眼闭眼帧 `m_closedFrame` 按当前渲染目标尺寸同步高质量预缩放并在同尺寸下直接 1:1 绘制，消除眨眼瞬间全身线条锐度闪变并降低贴图内存占用；
+  - 单击触摸的双击消抖等待延迟收紧至 `160–220 ms`（Windows 默认 `500 ms` 双击间隔下为 **`200 ms`**），响应更干脆。
+- **扩展角色包合集（`character-packs`）扩容至 12 款**：
+  - 新增 `gpt-bikini`、`claude-bikini`、`deepseek-bikini`、`qwen-bikini` 4 款 `640×960` 夏日特辑等身立绘角色包（支持 `v0.5.1+` 完整多部位台词与害羞反馈动画，向下兼容 `v0.5.0` 导入播放）。
+
 ## v0.5.0 — 2026-12-15
 
 ### 默认角色、协议与交互效率升级

@@ -18,7 +18,11 @@ public:
     const QPixmap &pixmap() const;
     QSize sizeHint() const override;
     QSize minimumSizeHint() const override;
-    void configureEffects(const CharacterEffectSpec &spec, bool enabled, bool lowPower);
+    void configureEffects(
+        const CharacterEffectSpec &spec,
+        bool enabled,
+        bool lowPower,
+        const QSize &targetSize = QSize());
     CharacterEffectsController &effects() { return m_effects; }
     QRectF contentRect() const;
     QPointF sourcePoint(const QPointF &viewPoint) const;

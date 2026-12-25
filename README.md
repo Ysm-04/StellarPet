@@ -53,7 +53,7 @@ Release 发布页（[`character-packs`](https://github.com/Ysm-04/StellarPet/rel
 | :---: | :---: | :---: | :---: |
 | <img src="resources/readme/gpt-bikini-idle.png" width="115" alt="GPT 白龙夏装" /> | <img src="resources/readme/claude-bikini-idle.png" width="115" alt="Claude 暖橘夏装" /> | <img src="resources/readme/deepseek-bikini-idle.png" width="115" alt="DeepSeek 深海夏装" /> | <img src="resources/readme/qwen-bikini-idle.png" width="115" alt="Qwen 国风夏装" /> |
 
-> 夏日特辑采用 `640×960` 等身画布与 `base.scale: 1.1` 预设（在 `50%` 全局缩放下与常规 Q 版角色体量协调、切换无需调整缩放滑块），兼容 `v0.5.0+` 直接拖拽 `.zip` 导入；同时内置头/胸/腰/腿多部位触摸专属台词（`touchZones`，精细部位台词需 `v0.5.1+` 或最新源码构建支持，在 `v0.5.0` 下自动平滑回退为通用轻触台词）。
+> 夏日特辑采用 `640×960` 等身画布与 `base.scale: 1.1` 预设（在 `50%` 全局缩放下与常规 Q 版角色体量协调、切换无需调整缩放滑块），在 **StellarPet v0.5.1+** 下原生支持头/胸/腰/腿多部位触摸专属台词与害羞反馈动画（`touchZones`，向下兼容 `v0.5.0` 平滑回退为通用轻触台词）。
 - **13 组零 Token 离线微互动与温和关怀**
   - 点击、轻拍、双击、拖拽等微互动均走内置离线台词库（支持角色人设覆盖），零 Token 消耗。
   - 支持久坐关怀与深夜提醒：当检测到外部编程 Agent 正在忙碌时自动延后，待本轮收工再顺带弹出提醒；搭配本地提醒提示音与自定义 `.wav` 音效导入。

@@ -153,6 +153,37 @@ CharacterDialogueScene CharacterDialogueProvider::sceneForTouchZone(PetTouchZone
     return CharacterDialogueScene::Tap;
 }
 
+QString CharacterDialogueProvider::feedbackStateForTouchZone(
+    PetTouchZone zone,
+    const CharacterTouchZones &zones,
+    const QString &defaultState)
+{
+    QString configured;
+    switch (zone)
+    {
+    case PetTouchZone::Head:
+        configured = zones.headState;
+        break;
+    case PetTouchZone::Chest:
+        configured = zones.chestState;
+        break;
+    case PetTouchZone::Waist:
+        configured = zones.waistState;
+        break;
+    case PetTouchZone::Legs:
+        configured = zones.legsState;
+        break;
+    case PetTouchZone::Body:
+        configured = zones.bodyState;
+        break;
+    case PetTouchZone::None:
+        break;
+    }
+
+    const QString trimmed = configured.trimmed();
+    return trimmed.isEmpty() ? defaultState : trimmed;
+}
+
 bool CharacterDialogueProvider::isCooldownElapsed(qint64 lastTriggerMs, qint64 nowMs, qint64 cooldownMs)
 {
     if (lastTriggerMs < 0)

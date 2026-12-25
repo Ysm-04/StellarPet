@@ -73,7 +73,7 @@ powershell -NoProfile -ExecutionPolicy Bypass -File tools/package_release.ps1 `
 
 ```powershell
 powershell -NoProfile -ExecutionPolicy Bypass -File tools/verify_release.ps1 `
-  -PackageRoot "dist/StellarPet-0.5.0-windows-x64"
+  -PackageRoot "dist/StellarPet-0.5.1-windows-x64"
 ```
 
 ---
@@ -94,7 +94,7 @@ powershell -NoProfile -ExecutionPolicy Bypass -File tools/package_character_stud
   -WindeployQtPath D:/Qt/6.5.3/msvc2019_64/bin/windeployqt.exe `
   -MsvcRuntimeDir "D:/vs2022/VC/Redist/MSVC/<version>/x64/Microsoft.VC143.CRT" `
   -WebpRuntimeDir build/webp-runtime/bundle `
-  -OutputDirectory dist/StellarPet-CharacterStudio-0.5.0-windows-x64
+  -OutputDirectory dist/StellarPet-CharacterStudio-0.5.1-windows-x64
 ```
 
 ---

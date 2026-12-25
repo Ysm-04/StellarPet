@@ -133,7 +133,12 @@ v1 仍只支持 PNG，不会因新增后端改变原素材、FPS 或路径配置
     "chestRatio": 0.38,
     "waistRatio": 0.54,
     "bodyMinX": 0.33,
-    "bodyMaxX": 0.67
+    "bodyMaxX": 0.67,
+    "headState": "happy",
+    "chestState": "drag",
+    "waistState": "drag",
+    "legsState": "drag",
+    "bodyState": "happy"
   },
   "dialogues": {
     "headpat": ["..."],
@@ -151,6 +156,7 @@ v1 仍只支持 PNG，不会因新增后端改变原素材、FPS 或路径配置
 | `chestRatio` | 可选（大于 `headRatio` 时启用胸部划分）；处于 `[bodyMinX, bodyMaxX]` 且 `headRatio ≤ y < chestRatio` 判定为 `Chest`（触发 `tapChest`） |
 | `waistRatio` | 可选（大于 `chestRatio` 时启用腰/腿划分）；处于 `[bodyMinX, bodyMaxX]` 且 `chestRatio ≤ y < waistRatio` 判定为 `Waist`（触发 `tapWaist`），`y ≥ waistRatio` 判定为 `Legs`（触发 `tapLegs`） |
 | `bodyMinX` / `bodyMaxX` | 默认 `0.0` / `1.0`；水平躯干判定范围，范围外（如翼尾、长发外伸区）判定为通用 `Body`（触发 `tap`） |
+| `headState` / `chestState` / `waistState` / `legsState` / `bodyState` | 可选字符串；点击对应分区时播放的状态动画名称，留空或角色包不包含该状态时回退为 `"happy"`（例如将 `chestState` / `waistState` / `legsState` 设为 `"drag"` 以触发害羞动画） |
 
 向后兼容与回退规则：
 - 未声明 `touchZones` 的旧版 v1/v2 角色包维持原行为（顶部 `0.36` 判定为摸头，其余区域为 `Body`）。

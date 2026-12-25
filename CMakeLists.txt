@@ -1,6 +1,6 @@
 cmake_minimum_required(VERSION 3.20)
 
-project(StellarPet VERSION 0.5.0 LANGUAGES CXX)
+project(StellarPet VERSION 0.5.1 LANGUAGES CXX)
 
 # Some Chinese MSVC/CMake combinations misdecode the detected /showIncludes
 # prefix. Ninja then misses header dependencies and can mix incompatible ABIs.

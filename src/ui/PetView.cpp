@@ -1,5 +1,6 @@
 #include "PetView.h"
 
+#include <QImage>
 #include <QPainter>
 #include <QStyle>
 #include <cmath>
@@ -12,10 +13,26 @@ PetView::PetView(QWidget *parent)
     m_effects.changed = [this] { update(); };
 }
 
-void PetView::configureEffects(const CharacterEffectSpec &spec, bool enabled, bool lowPower)
+void PetView::configureEffects(
+    const CharacterEffectSpec &spec,
+    bool enabled,
+    bool lowPower,
+    const QSize &targetSize)
 {
     m_effects.configure(spec, enabled, lowPower);
-    m_closedFrame = enabled && !spec.closedFrame.isEmpty() ? QPixmap(spec.closedFrame) : QPixmap();
+    if (enabled && !spec.closedFrame.isEmpty())
+    {
+        QImage closedImage(spec.closedFrame);
+        if (!closedImage.isNull() && targetSize.isValid())
+        {
+            closedImage = closedImage.scaled(targetSize, Qt::KeepAspectRatio, Qt::SmoothTransformation);
+        }
+        m_closedFrame = closedImage.isNull() ? QPixmap() : QPixmap::fromImage(closedImage);
+    }
+    else
+    {
+        m_closedFrame = QPixmap();
+    }
     updateGeometry();
     update();
 }
@@ -118,7 +135,12 @@ void PetView::paintEvent(QPaintEvent *)
         painter.save();
         painter.setTransform(frameTransform());
         if (pose.closed && !m_closedFrame.isNull())
-            painter.drawPixmap(frameRect, m_closedFrame, QRectF(QPointF(0, 0), m_closedFrame.size()));
+        {
+            if (m_closedFrame.deviceIndependentSize().toSize() == frameRect.size().toSize())
+                painter.drawPixmap(frameRect.topLeft(), m_closedFrame);
+            else
+                painter.drawPixmap(frameRect, m_closedFrame, QRectF(QPointF(0, 0), m_closedFrame.size()));
+        }
         else
             painter.drawPixmap(frameRect.topLeft(), m_frame);
         painter.restore();
